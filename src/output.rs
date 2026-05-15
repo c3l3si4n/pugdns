@@ -9,7 +9,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::dnsmsg::{JsonDnsResult, response_code_u16};
+use crate::dnsmsg::{JsonDnsRecord, JsonDnsResult, response_code_u16};
 
 const WRITER_QUEUE_CAPACITY: usize = 16_384;
 const WRITER_BUFFER_BYTES: usize = 64 * 1024;
@@ -19,6 +19,8 @@ const WRITER_BUFFER_BYTES: usize = 64 * 1024;
 pub struct WriterStats {
     /// Results written to output.
     pub saved: u64,
+    /// Discovered NS records written to output.
+    pub ns_saved: u64,
     /// Results skipped because of configured response codes.
     pub skipped: u64,
     /// Serialization or write errors.
@@ -70,17 +72,23 @@ impl WriterResult {
     }
 }
 
+#[derive(Debug)]
+enum WriterEntry {
+    Result(WriterResult),
+    DiscoveredNs(JsonDnsRecord),
+}
+
 /// Asynchronous result writer for pugdns output files.
 #[derive(Debug)]
 pub struct ResultWriter {
-    sender: Option<Sender<WriterResult>>,
+    sender: Option<Sender<WriterEntry>>,
     handle: Option<thread::JoinHandle<WriterStats>>,
 }
 
 /// Cloneable sender for worker threads.
 #[derive(Debug, Clone)]
 pub struct ResultWriterSender {
-    sender: Sender<WriterResult>,
+    sender: Sender<WriterEntry>,
 }
 
 impl ResultWriterSender {
@@ -94,7 +102,24 @@ impl ResultWriterSender {
     ///
     /// Returns `OutputError::Closed` if the writer has shut down.
     pub fn send(&self, result: WriterResult) -> Result<(), OutputError> {
-        self.sender.send(result).map_err(|_| OutputError::Closed)
+        self.sender
+            .send(WriterEntry::Result(result))
+            .map_err(|_| OutputError::Closed)
+    }
+
+    /// Queue one discovered NS record.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Structured NS record discovered by iterative resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutputError::Closed` if the writer has shut down.
+    pub fn send_discovered_ns(&self, record: JsonDnsRecord) -> Result<(), OutputError> {
+        self.sender
+            .send(WriterEntry::DiscoveredNs(record))
+            .map_err(|_| OutputError::Closed)
     }
 }
 
@@ -113,18 +138,20 @@ impl ResultWriter {
     ///
     /// Returns `OutputError` if the output file cannot be created.
     pub fn start(config: &Config) -> Result<Self, OutputError> {
-        let (sender, receiver) = bounded::<WriterResult>(WRITER_QUEUE_CAPACITY);
+        let (sender, receiver) = bounded::<WriterEntry>(WRITER_QUEUE_CAPACITY);
         let skip_codes: HashSet<u16> = config.skip_codes.iter().copied().collect();
         if config.output_file.is_empty() {
             let handle = thread::spawn(move || {
                 let mut stats = WriterStats::default();
-                for result in receiver {
-                    let rcode = response_code_u16(result.message.metadata.response_code);
-                    if skip_codes.contains(&rcode) {
-                        stats.skipped += 1;
-                        continue;
+                for entry in receiver {
+                    if let WriterEntry::Result(result) = entry {
+                        let rcode = response_code_u16(result.message.metadata.response_code);
+                        if skip_codes.contains(&rcode) {
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        stats.saved += 1;
                     }
-                    stats.saved += 1;
                 }
                 stats
             });
@@ -143,19 +170,35 @@ impl ResultWriter {
         let handle = thread::spawn(move || {
             let mut stats = WriterStats::default();
             let mut writer = BufWriter::with_capacity(WRITER_BUFFER_BYTES, file);
-            for result in receiver {
-                let rcode = response_code_u16(result.message.metadata.response_code);
-                if skip_codes.contains(&rcode) {
-                    stats.skipped += 1;
-                    continue;
-                }
-                let write_result = if mode == "names" {
-                    write_name_result(&mut writer, &result)
-                } else {
-                    write_json_result(&mut writer, &result)
+            for entry in receiver {
+                let write_result = match entry {
+                    WriterEntry::Result(result) => {
+                        let rcode = response_code_u16(result.message.metadata.response_code);
+                        if skip_codes.contains(&rcode) {
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        if mode == "names" {
+                            write_name_result(&mut writer, &result)
+                        } else {
+                            write_json_result(&mut writer, &result)
+                        }
+                        .map(|()| {
+                            stats.saved += 1;
+                        })
+                    }
+                    WriterEntry::DiscoveredNs(record) => {
+                        if mode == "names" {
+                            Ok(())
+                        } else {
+                            write_json_ns_record(&mut writer, record).map(|()| {
+                                stats.ns_saved += 1;
+                            })
+                        }
+                    }
                 };
                 match write_result {
-                    Ok(()) => stats.saved += 1,
+                    Ok(()) => {}
                     Err(_) => stats.errors += 1,
                 }
             }
@@ -184,7 +227,9 @@ impl ResultWriter {
         let Some(sender) = &self.sender else {
             return Err(OutputError::Closed);
         };
-        sender.send(result).map_err(|_| OutputError::Closed)
+        sender
+            .send(WriterEntry::Result(result))
+            .map_err(|_| OutputError::Closed)
     }
 
     /// Return a cloneable sender for worker threads.
@@ -223,6 +268,15 @@ fn write_json_result<W: Write>(writer: &mut W, result: &WriterResult) -> std::io
     writer.write_all(b"\n")
 }
 
+fn write_json_ns_record<W: Write>(
+    writer: &mut W,
+    record: JsonDnsRecord,
+) -> std::io::Result<()> {
+    let json = JsonDnsResult::from_discovered_ns(record);
+    serde_json::to_writer(&mut *writer, &json).map_err(std::io::Error::other)?;
+    writer.write_all(b"\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +299,35 @@ mod tests {
             String::from_utf8(output).expect("output should be UTF-8"),
             "www.example.com.\n"
         );
+    }
+
+    #[test]
+    fn json_mode_writes_structured_ns_records_from_authority_section() {
+        use hickory_proto::rr::RData;
+        use hickory_proto::rr::rdata::NS;
+
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(
+            Name::from_ascii("www.child.example.").expect("test name should parse"),
+            RecordType::A,
+        ));
+        message.add_authority(hickory_proto::rr::Record::from_rdata(
+            Name::from_ascii("child.example.").expect("test name should parse"),
+            300,
+            RData::NS(NS(
+                Name::from_ascii("NS1.Child.Example.").expect("test name should parse"),
+            )),
+        ));
+        let result = WriterResult::new("www.child.example.", message);
+        let mut output = Vec::new();
+
+        write_json_result(&mut output, &result).expect("json result should write");
+
+        let value: serde_json::Value =
+            serde_json::from_slice(&output).expect("output should be JSON");
+        assert_eq!(value["name"], "www.child.example.");
+        assert_eq!(value["ns_records"][0]["name"], "child.example.");
+        assert_eq!(value["ns_records"][0]["rtype"], "NS");
+        assert_eq!(value["ns_records"][0]["data"], "ns1.child.example.");
     }
 }

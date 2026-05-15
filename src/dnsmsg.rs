@@ -44,6 +44,23 @@ pub struct JsonDnsResult {
     pub authorities: Vec<String>,
     /// Additional-section records rendered in presentation format.
     pub additionals: Vec<String>,
+    /// Structured answer records for downstream ingestion.
+    pub records: Vec<JsonDnsRecord>,
+    /// Structured NS records discovered in answer or authority sections.
+    pub ns_records: Vec<JsonDnsRecord>,
+}
+
+/// Structured DNS record emitted in JSONL output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonDnsRecord {
+    /// Owner name.
+    pub name: String,
+    /// DNS record type.
+    pub rtype: String,
+    /// Record TTL when the response carried one.
+    pub ttl: Option<u32>,
+    /// Record data in presentation format.
+    pub data: String,
 }
 
 impl JsonDnsResult {
@@ -68,6 +85,52 @@ impl JsonDnsResult {
             answers: message.answers.iter().map(record_to_string).collect(),
             authorities: message.authorities.iter().map(record_to_string).collect(),
             additionals: message.additionals.iter().map(record_to_string).collect(),
+            records: message.answers.iter().map(json_record).collect(),
+            ns_records: json_ns_records(message),
+        }
+    }
+
+    /// Build a JSON-friendly synthetic result for one discovered NS record.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Nameserver record discovered while walking authorities.
+    ///
+    /// # Returns
+    ///
+    /// JSON-serializable response summary containing the NS record.
+    pub fn from_discovered_ns(record: JsonDnsRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            rcode: 0,
+            rcode_text: "DISCOVERED".to_owned(),
+            truncated: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            records: vec![record.clone()],
+            ns_records: vec![record],
+        }
+    }
+}
+
+impl JsonDnsRecord {
+    /// Create an NS record.
+    ///
+    /// # Arguments
+    ///
+    /// * `zone` - Owner zone name.
+    /// * `ns_name` - Nameserver target.
+    ///
+    /// # Returns
+    ///
+    /// Structured NS record with normalized names.
+    pub fn ns(zone: impl AsRef<str>, ns_name: impl AsRef<str>) -> Self {
+        Self {
+            name: normalize_dns_name(zone.as_ref()),
+            rtype: "NS".to_owned(),
+            ttl: None,
+            data: normalize_dns_name(ns_name.as_ref()),
         }
     }
 }
@@ -307,6 +370,27 @@ pub fn answer_ns_records(message: &Message) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Return structured NS records from answer and authority sections.
+///
+/// # Arguments
+///
+/// * `message` - DNS response.
+///
+/// # Returns
+///
+/// Deduplicated structured NS records.
+pub fn json_ns_records(message: &Message) -> Vec<JsonDnsRecord> {
+    let mut seen = std::collections::HashSet::new();
+    message
+        .answers
+        .iter()
+        .chain(message.authorities.iter())
+        .map(json_record)
+        .filter(|record| record.rtype == "NS")
+        .filter(|record| seen.insert((record.name.clone(), record.data.clone())))
+        .collect()
+}
+
 /// Return answer CNAME targets.
 ///
 /// # Arguments
@@ -511,6 +595,24 @@ fn normalized_name_consumed(name: &[u8], offset: usize) -> bool {
 
 fn record_to_string(record: &Record) -> String {
     record.to_string()
+}
+
+fn json_record(record: &Record) -> JsonDnsRecord {
+    let data = record.data.to_string();
+    JsonDnsRecord {
+        name: normalize_hickory_name(&record.name),
+        rtype: record.record_type().to_string(),
+        ttl: Some(record.ttl),
+        data: normalize_record_data(record.record_type(), &data),
+    }
+}
+
+fn normalize_record_data(rtype: RecordType, data: &str) -> String {
+    if matches!(rtype, RecordType::NS | RecordType::CNAME | RecordType::PTR) {
+        normalize_dns_name(data)
+    } else {
+        data.trim().to_owned()
+    }
 }
 
 #[cfg(test)]

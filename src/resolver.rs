@@ -24,8 +24,9 @@ use crate::authority::{
 };
 use crate::config::Config;
 use crate::dnsmsg::{
+    JsonDnsRecord,
     answer_a_ips_for_name, answer_ns_records, authority_ns_records, first_answer_cname_target,
-    has_answer_cname, has_answer_normalized, has_authority_ns, normalize_dns_name,
+    has_answer_cname, has_answer_normalized, has_authority_ns, json_ns_records, normalize_dns_name,
 };
 use crate::report::NetworkCounters;
 
@@ -1280,6 +1281,7 @@ pub struct IterativeResolver {
     authority_cooldown_timeouts: u32,
     addr_background_enabled: bool,
     cut_cache: FastDashMap<String, ZoneCut>,
+    discovered_ns: FastDashMap<String, JsonDnsRecord>,
     addr_cache: FastDashMap<String, AddressSet>,
     inflight_cut_lookups: Mutex<FastHashSet<String>>,
     inflight_cut_cv: Condvar,
@@ -1399,6 +1401,7 @@ impl IterativeResolver {
                 .max(1),
             addr_background_enabled: address_background_enabled(),
             cut_cache: fast_dashmap(),
+            discovered_ns: fast_dashmap(),
             addr_cache: fast_dashmap(),
             inflight_cut_lookups: Mutex::new(fast_hashset()),
             inflight_cut_cv: Condvar::new(),
@@ -1748,6 +1751,25 @@ impl IterativeResolver {
             xdp_client_send_wait_nanos: 0,
             xdp_client_send_wait_max_nanos: 0,
         }
+    }
+
+    /// Return NS records discovered while walking iterative authorities.
+    ///
+    /// # Returns
+    ///
+    /// Deduplicated NS records sorted by owner and target.
+    pub fn discovered_ns_records(&self) -> Vec<JsonDnsRecord> {
+        let mut records = self
+            .discovered_ns
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.data.cmp(&right.data))
+        });
+        records
     }
 
     fn resolve_inner<S>(
@@ -2648,6 +2670,7 @@ impl IterativeResolver {
         match result {
             Ok(outcome) => {
                 self.stats.responses.fetch_add(1, Ordering::Relaxed);
+                self.record_discovered_ns(&outcome.message);
                 self.observe_response_zone(&target.cut_name);
                 if let Some(responder) = outcome.responder {
                     match outcome.message.metadata.response_code {
@@ -2686,6 +2709,13 @@ impl IterativeResolver {
                 self.stats.query_errors.fetch_add(1, Ordering::Relaxed);
                 Err(source)
             }
+        }
+    }
+
+    fn record_discovered_ns(&self, message: &Message) {
+        for record in json_ns_records(message) {
+            let key = format!("{}\0{}", record.name, record.data);
+            self.discovered_ns.entry(key).or_insert(record);
         }
     }
 
@@ -4103,8 +4133,14 @@ mod tests {
             ),
             EventedAuthorityHandle::new(77),
         ));
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_authority(Record::from_rdata(
+            test_name("child.example."),
+            300,
+            RData::NS(NS(test_name("ns1.child.example."))),
+        ));
         let response = ResolveOutcome {
-            message: Message::new(7, MessageType::Response, OpCode::Query),
+            message,
             network: NetworkCounters {
                 tx_packets: 2,
                 rx_packets: 1,
@@ -4130,6 +4166,11 @@ mod tests {
         assert_eq!(snapshot.tx_payload_bytes, 80);
         assert_eq!(snapshot.rx_payload_bytes, 120);
         assert_eq!(snapshot.authority_score_size, 1);
+        let discovered_ns = resolver.discovered_ns_records();
+        assert_eq!(discovered_ns.len(), 1);
+        assert_eq!(discovered_ns[0].name, "child.example.");
+        assert_eq!(discovered_ns[0].rtype, "NS");
+        assert_eq!(discovered_ns[0].data, "ns1.child.example.");
     }
 
     #[test]

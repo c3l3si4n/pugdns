@@ -157,6 +157,8 @@ pub struct ReportDomains {
     pub processed: u64,
     /// Responses saved by output writer.
     pub successful: u64,
+    /// Discovered NS records saved by output writer.
+    pub ns_records: u64,
     /// Domains failed.
     pub failed: u64,
     /// Domains failed because all selected authorities timed out.
@@ -399,6 +401,7 @@ pub fn build_report(
             unique: counters.unique,
             processed: counters.processed,
             successful: writer.saved,
+            ns_records: writer.ns_saved,
             failed: counters.failed,
             failed_timeout: counters.failed_timeout,
             failed_no_authorities: counters.failed_no_authorities,

@@ -172,12 +172,14 @@ pub fn run_iterative_scan_with_resolver(
         stats.merge_into(&mut counters, &mut network);
     }
     resolver.stop_background_address_workers();
+    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
     } else {
         WriterStats {
             saved: counters.successful,
+            ns_saved: 0,
             skipped: 0,
             errors: 0,
         }
@@ -349,12 +351,14 @@ where
     for handle in fallback_handles {
         handle.join().map_err(|_| ScanError::WorkerPanic)?;
     }
+    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
     } else {
         WriterStats {
             saved: counters.successful.load(Ordering::Relaxed),
+            ns_saved: 0,
             skipped: 0,
             errors: 0,
         }
@@ -366,6 +370,18 @@ where
         writer: writer_stats,
         iterative: resolver.snapshot(),
     })
+}
+
+fn write_discovered_ns_records(
+    resolver: &IterativeResolver,
+    writer_sender: &Option<ResultWriterSender>,
+) {
+    let Some(writer_sender) = writer_sender else {
+        return;
+    };
+    for record in resolver.discovered_ns_records() {
+        let _ = writer_sender.send_discovered_ns(record);
+    }
 }
 
 fn submit_evented_domain<C>(
