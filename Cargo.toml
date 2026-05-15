@@ -1,11 +1,11 @@
 [package]
-name = "pugdns-rs"
-version = "0.1.0"
+name = "pugdns"
+version = "1.0.6"
 edition = "2024"
 rust-version = "1.95"
-description = "Rust implementation of the pugdns DNS scanner"
+description = "High-performance AF_XDP DNS scanner"
 license = "MIT"
-default-run = "pugdns-rs"
+default-run = "pugdns"
 
 [dependencies]
 anyhow = "1.0"

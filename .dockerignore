@@ -1,7 +1,7 @@
 .git
 .vscode
 pugdns
-pugdns-rs/target/
+target/
 results.json
 results.jsonl
 *.jsonl

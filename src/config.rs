@@ -6,10 +6,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Runtime configuration for the Rust pugdns binary.
+/// Runtime configuration for the pugdns binary.
 ///
-/// Field names intentionally mirror the Go YAML/JSON schema so existing
-/// configuration files can be reused during the migration.
+/// Field names intentionally remain stable so existing YAML/JSON configuration
+/// files keep working across releases.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {

@@ -172,13 +172,13 @@ pub fn query_payload_capacity(fqdn: &str) -> usize {
 /// # Examples
 ///
 /// ```
-/// use pugdns_rs::dns_wire::{write_query_payload, QueryOptions};
+/// use pugdns::dns_wire::{write_query_payload, QueryOptions};
 ///
 /// let mut buf = [0u8; 128];
 /// let len = write_query_payload(&mut buf, "example.com.", QueryOptions::iterative_a(7))?;
 /// assert_eq!(&buf[0..2], &[0, 7]);
 /// assert!(len > 0);
-/// # Ok::<(), pugdns_rs::dns_wire::WireError>(())
+/// # Ok::<(), pugdns::dns_wire::WireError>(())
 /// ```
 pub fn write_query_payload(
     dst: &mut [u8],

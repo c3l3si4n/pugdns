@@ -1,8 +1,8 @@
 //! Rust hot-path components for pugdns.
 //!
-//! This crate starts with allocation-conscious DNS wire encoding, IPv4/UDP
-//! packet assembly, and authority fanout selection. Those are the parts of the
-//! Go iterative resolver that profiling showed on the critical path.
+//! This crate keeps allocation-conscious DNS wire encoding, IPv4/UDP packet
+//! assembly, authority fanout selection, and AF_XDP scan orchestration on the
+//! critical path.
 
 pub mod authority;
 pub mod config;

@@ -161,7 +161,7 @@ If you really want to build from source, here's a rough guide on how to do so:
     ```bash
     ./build.sh
     ```
-    This builds `pugdns-rs` in release mode and copies the Rust binary to `./pugdns`.
+    This builds `pugdns` in release mode and copies the binary to `./pugdns`.
 4.  **Run:**
     ```bash
     sudo ./pugdns [flags...]

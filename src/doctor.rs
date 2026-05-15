@@ -61,7 +61,7 @@ pub fn run_doctor(config: &Config, source: Option<&DomainSource>) -> Vec<DoctorC
 ///
 /// Exit code compatible with process termination.
 pub fn render_doctor(checks: &[DoctorCheck]) -> i32 {
-    eprintln!("pugdns-rs doctor");
+    eprintln!("pugdns doctor");
     let mut failed = false;
     for check in checks {
         if check.status == DoctorStatus::Fail {

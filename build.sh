@@ -12,12 +12,9 @@ echo "Version: $VERSION"
 echo "Build Time: $BUILD_TIME"
 echo "Git Commit: $GIT_COMMIT"
 
-(
-    cd pugdns-rs
-    cargo build --release --bin pugdns-rs
-)
+cargo build --release --bin pugdns
 
-cp pugdns-rs/target/release/pugdns-rs ./pugdns
+cp target/release/pugdns ./pugdns
 
 echo "Build successful! Binary: ./pugdns"
 echo ""

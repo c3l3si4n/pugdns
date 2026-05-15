@@ -13,9 +13,8 @@ RUN apt-get update && \
 
 WORKDIR /src
 COPY . .
-WORKDIR /src/pugdns-rs
-RUN cargo test && cargo build --release --bin pugdns-rs && \
-    cp target/release/pugdns-rs /pugdns
+RUN cargo test && cargo build --release --bin pugdns && \
+    cp target/release/pugdns /pugdns
 
 FROM debian:trixie-slim
 RUN apt-get update && \

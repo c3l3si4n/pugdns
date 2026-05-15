@@ -5,11 +5,11 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use pugdns_rs::config::{Config, generate_example_config};
-use pugdns_rs::doctor::{render_doctor, run_doctor};
-use pugdns_rs::input::{DomainSource, read_items_from_file};
-use pugdns_rs::report::{build_report, render_summary, write_metrics};
-use pugdns_rs::xdp_scan::{run_iterative_xdp_scan, run_recursive_xdp_scan};
+use pugdns::config::{Config, generate_example_config};
+use pugdns::doctor::{render_doctor, run_doctor};
+use pugdns::input::{DomainSource, read_items_from_file};
+use pugdns::report::{build_report, render_summary, write_metrics};
+use pugdns::xdp_scan::{run_iterative_xdp_scan, run_recursive_xdp_scan};
 use tracing_subscriber::EnvFilter;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,7 +17,7 @@ const BUILD_TIME: &str = "unknown";
 const GIT_COMMIT: &str = "unknown";
 
 #[derive(Debug, Parser)]
-#[command(name = "pugdns-rs", version, about = "Rust DNS scanner for pugdns")]
+#[command(name = "pugdns", version, about = "High-performance AF_XDP DNS scanner")]
 struct Cli {
     #[arg(long)]
     domains: Option<PathBuf>,
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn cli_keeps_common_scan_controls() {
         let cli = Cli::try_parse_from([
-            "pugdns-rs",
+            "pugdns",
             "--domains",
             "domains.txt",
             "--nameservers",
@@ -345,7 +345,7 @@ mod tests {
             "--adaptive-min-inflight",
             "--adaptive-trace-file",
         ] {
-            let error = Cli::try_parse_from(["pugdns-rs", flag, "1"])
+            let error = Cli::try_parse_from(["pugdns", flag, "1"])
                 .expect_err("internal tuning flag should not be exposed");
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
