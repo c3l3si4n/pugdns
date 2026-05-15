@@ -1,0 +1,13 @@
+.git
+.vscode
+pugdns
+pugdns-rs/target/
+results.json
+results.jsonl
+*.jsonl
+*.pprof
+*.data
+metrics*.json
+*.txt
+*bpfeb*
+*bpfel*

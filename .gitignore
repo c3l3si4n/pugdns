@@ -4,5 +4,8 @@
 pugdns
 go.sum
 results.json
-
-
+results.jsonl
+*.jsonl
+metrics*.json
+perf*.data
+pugdns-rs/target/

@@ -9,13 +9,15 @@
 #include <linux/udp.h>
 #include <stddef.h>
 
-#define MAX_DNS_PAYLOAD 4096
+#define MAX_DNS_PAYLOAD 1500
 
 /* Metadata structure */
 struct dns_event_meta {
     __u16 src_port;
     __u16 dest_port;
     __u16 payload_size;
+    __u16 packet_size;
+    __u32 src_ip;
 };
 
 /* Ring buffer map */
@@ -34,7 +36,6 @@ struct {
 
 char __license[] SEC("license") = "GPL";
 
-// Define reserve_size globally as a const for clarity
 const __u64 reserve_size = sizeof(struct dns_event_meta) + MAX_DNS_PAYLOAD;
 
 SEC("xdp")
@@ -48,10 +49,14 @@ int dump_dns_packets(struct xdp_md *ctx)
     void *payload_start;
     __u16 payload_size; // Actual payload size for this packet
     __u16 dest_port_h;
+    __u64 packet_size;
     __u32 zero = 0;
 
     // 1. Ethernet Header Check
     if ((void *)(eth + 1) > data_end)
+        return XDP_PASS;
+    packet_size = (__u64)data_end - (__u64)data;
+    if (packet_size > 0xffff)
         return XDP_PASS;
 
     // 2. Check for IPv4
@@ -108,7 +113,8 @@ int dump_dns_packets(struct xdp_md *ctx)
     // ***** At this point, the verifier KNOWS payload_size <= MAX_DNS_PAYLOAD *****
 
 
-    // 11. Reserve MAX size in Ring Buffer
+    // 11. Reserve MAX size in Ring Buffer. bpf_ringbuf_reserve() requires a
+    // verifier-known constant reservation size for direct writes.
     struct dns_event_meta *meta = bpf_ringbuf_reserve(&events, reserve_size, 0);
     if (!meta) {
         // Ring buffer full, increment drop count
@@ -123,6 +129,8 @@ int dump_dns_packets(struct xdp_md *ctx)
     meta->src_port = 53;
     meta->dest_port = dest_port_h;
     meta->payload_size = payload_size; // Store the validated size
+    meta->packet_size = (__u16)packet_size;
+    meta->src_ip = ip->saddr;
 
     // 13. Copy ACTUAL Payload Data
     // Destination: (void*)meta + sizeof(*meta)

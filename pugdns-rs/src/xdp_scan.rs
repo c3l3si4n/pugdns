@@ -1,0 +1,3623 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use aya::maps::{Array as BpfArray, HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf};
+use aya::programs::{Xdp, XdpFlags as AyaXdpFlags, links::FdLink};
+use aya::{Ebpf, include_bytes_aligned};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::RecordType;
+use netring::afxdp::{XdpMode, XdpSocketBuilder};
+use thiserror::Error;
+
+use crate::config::Config;
+use crate::dns_wire::{QueryOptions, write_query_payload};
+use crate::dnsmsg::{hickory_name_matches, normalize_dns_name, parse_message};
+use crate::input::{DomainSource, InputError};
+use crate::output::{OutputError, ResultWriter, WriterResult};
+use crate::packet::{PacketFields, PacketTemplate};
+use crate::report::{NetworkCounters, RunCounters};
+use crate::resolver::{
+    DnsQueryClient, EventedAuthorityHandle, EventedDnsQueryClient, EventedQueryCompletion,
+    IterativeResolver, IterativeSnapshot, ResolveError, ResolveOutcome, ServerBatch,
+};
+use crate::scan::{
+    ScanResult, run_evented_iterative_scan_with_resolver, run_iterative_scan_with_resolver,
+};
+
+const FRAME_SIZE: usize = 2048;
+const XDP_FRAME_COUNT: usize = 32_768;
+const DEFAULT_XDP_ENGINE_REQUEST_BATCH: usize = 1024;
+const BLOCKING_RESPONSE_CHANNEL_CAPACITY: usize = 16;
+const DNS_RING_META_LEN: usize = 12;
+const DEFAULT_DNS_RING_POLL_TIMEOUT: Duration = Duration::from_micros(500);
+const DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT: Duration = Duration::ZERO;
+const DNS_QTYPE_A: u16 = 1;
+const RECURSIVE_RESOLVER_SELECTION_POWER: usize = 4;
+const PUGDNS_MIN_DNS_SOURCE_PORT: u16 = 61_000;
+const PUGDNS_MAX_DNS_SOURCE_PORT: u16 = 65_535;
+const PUGDNS_DNS_SOURCE_PORT_COUNT: usize =
+    (PUGDNS_MAX_DNS_SOURCE_PORT - PUGDNS_MIN_DNS_SOURCE_PORT + 1) as usize;
+const MAX_PENDING_DNS_IDS: usize = u16::MAX as usize;
+const MAX_RECURSIVE_PENDING_QUERIES: usize = PUGDNS_DNS_SOURCE_PORT_COUNT * (u16::MAX as usize);
+const SELECTIVE_DNS_XDP_OBJECT: &[u8] = include_bytes_aligned!(concat!(
+    env!("OUT_DIR"),
+    "/selective_dns_xdp.o"
+));
+
+thread_local! {
+    static XDP_RESPONSE_CHANNEL: RefCell<Option<XdpClientResponseChannel>> =
+        RefCell::new(None);
+}
+
+/// AF_XDP scan errors.
+#[derive(Debug, Error)]
+pub enum XdpScanError {
+    /// Config is invalid for AF_XDP.
+    #[error("{0}")]
+    Config(String),
+    /// Input failed.
+    #[error("{0}")]
+    Input(#[from] InputError),
+    /// Output failed.
+    #[error("{0}")]
+    Output(#[from] OutputError),
+    /// Packet creation failed.
+    #[error("{0}")]
+    Packet(#[from] crate::packet::PacketError),
+    /// DNS encoding failed.
+    #[error("{0}")]
+    Wire(#[from] crate::dns_wire::WireError),
+    /// AF_XDP socket failed.
+    #[error("AF_XDP error: {0}")]
+    Xdp(String),
+    /// Network identity could not be discovered.
+    #[error("{0}")]
+    Network(String),
+}
+
+/// Run recursive mode using AF_XDP packet I/O.
+///
+/// # Arguments
+///
+/// * `config` - Runtime configuration.
+/// * `source` - Domain source.
+/// * `total_domains` - Input domain count.
+///
+/// # Returns
+///
+/// Scan counters and writer stats.
+///
+/// # Errors
+///
+/// Returns `XdpScanError` when setup, I/O, or writing fails.
+pub fn run_recursive_xdp_scan(
+    config: &mut Config,
+    source: DomainSource,
+    total_domains: usize,
+) -> Result<ScanResult, XdpScanError> {
+    if config.resolve_mode != "recursive" {
+        return Err(XdpScanError::Config(
+            "recursive AF_XDP scan requires -resolve-mode recursive"
+                .to_owned(),
+        ));
+    }
+    let nameservers = config
+        .prepare_nameservers()
+        .map_err(|source| XdpScanError::Config(source.to_string()))?;
+    let network_identity = NetworkIdentity::discover(config, nameservers[0])?;
+    let template = PacketTemplate::new(
+        network_identity.src_ip.octets(),
+        network_identity.src_mac,
+        network_identity.dst_mac,
+    );
+    let mut runtime = build_xdp_runtime(config)?;
+    let writer = ResultWriter::start(config)?;
+    let writer_sender = writer.sender().ok_or(OutputError::Closed)?;
+
+    let mut queue = VecDeque::new();
+    source.for_each(|domain| {
+        queue.push_back(normalize_dns_name(&domain));
+        Ok(())
+    })?;
+
+    let inflight_limit = recursive_inflight_limit(config, nameservers.len());
+    let retry_limit = recursive_retry_limit(config, inflight_limit);
+    let mut pending = RecursivePendingMap::with_capacity_and_hasher(
+        inflight_limit,
+        BuildIdentityHasher,
+    );
+    let mut seen = HashMap::<String, ()>::with_capacity(queue.len().min(1_000_000));
+    let resolver_lookup = nameservers
+        .iter()
+        .enumerate()
+        .map(|(index, ip)| (*ip, index))
+        .collect::<HashMap<Ipv4Addr, usize>>();
+    let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+    let mut counters = RunCounters {
+        input: total_domains,
+        ..RunCounters::default()
+    };
+    let mut network = NetworkCounters::default();
+    let mut next_dns_id = 1u16;
+    let mut next_source_port = PUGDNS_MIN_DNS_SOURCE_PORT;
+    let mut next_ip_id = 1u16;
+    let mut resolver_index = queue.len().wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let mut payload = [0u8; 512];
+    let mut frame = [0u8; FRAME_SIZE];
+    let poll_timeout = Duration::from_millis(config.poll_timeout_ms);
+
+    while !queue.is_empty() || !pending.is_empty() {
+        while pending.len() < inflight_limit && !queue.is_empty() {
+            let Some(domain) = queue.pop_front() else {
+                break;
+            };
+            if seen.contains_key(&domain) {
+                continue;
+            }
+            let key = next_available_recursive_key(
+                &pending,
+                &mut next_dns_id,
+                &mut next_source_port,
+            );
+            let dns_id = engine_key_dns_id(key);
+            let source_port = engine_key_source_port(key);
+            let selected_resolver = select_recursive_resolver(
+                &resolver_pool,
+                config,
+                &mut resolver_index,
+                None,
+                Instant::now(),
+                false,
+            );
+            let server = nameservers[selected_resolver];
+            runtime.rx.activate_query(source_port, dns_id)?;
+            let sent = match send_xdp_query(
+                &mut runtime.socket,
+                &template,
+                &mut payload,
+                &mut frame,
+                &domain,
+                server,
+                source_port,
+                dns_id,
+                next_ip_id,
+            ) {
+                Ok(sent) => sent,
+                Err(source) => {
+                    runtime.rx.deactivate_query(source_port, dns_id);
+                    return Err(source);
+                }
+            };
+            if let Some(frame_len) = sent {
+                let sent_at = Instant::now();
+                next_ip_id = next_ip_id.wrapping_add(1);
+                seen.insert(domain.clone(), ());
+                counters.unique += 1;
+                resolver_pool.record_sent(selected_resolver);
+                network.tx_packets += 1;
+                network.tx_bytes += frame_len as u64;
+                pending.insert(
+                    key,
+                    PendingQuery {
+                        domain,
+                        server_index: selected_resolver,
+                        attempts: 0,
+                        due: sent_at + resolver_pool.retry_timeout(config, selected_resolver),
+                        sent_at,
+                        timeout_recorded: false,
+                        previous_server_index: None,
+                        previous_sent_at: None,
+                    },
+                );
+            } else {
+                runtime.rx.deactivate_query(source_port, dns_id);
+                network.tx_drops += 1;
+                queue.push_front(domain);
+                break;
+            }
+        }
+        runtime
+            .socket
+            .flush()
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+
+        drain_xdp_responses(
+            &mut runtime.rx,
+            &mut pending,
+            &writer_sender,
+            &mut counters,
+            &mut network,
+            &resolver_lookup,
+            &mut resolver_pool,
+            config.adaptive_ewma_alpha,
+        )?;
+        retry_due_queries(
+            config,
+            &mut runtime.socket,
+            &mut runtime.rx,
+            &template,
+            &nameservers,
+            &mut payload,
+            &mut frame,
+            &mut pending,
+            &mut network,
+            &mut counters,
+            &mut next_ip_id,
+            &mut resolver_pool,
+            &mut resolver_index,
+            retry_limit,
+        )?;
+        if pending.is_empty() {
+            continue;
+        }
+        runtime.rx.poll(poll_timeout);
+    }
+
+    drop(writer_sender);
+    let writer_stats = writer.finish()?;
+    Ok(ScanResult {
+        counters,
+        network,
+        writer: writer_stats,
+        iterative: IterativeSnapshot::default(),
+    })
+}
+
+/// Run iterative mode using the Rust AF_XDP DNS exchange engine.
+///
+/// # Arguments
+///
+/// * `config` - Runtime configuration.
+/// * `source` - Domain source.
+/// * `total_domains` - Input domain count.
+///
+/// # Returns
+///
+/// Scan counters and writer stats.
+///
+/// # Errors
+///
+/// Returns `XdpScanError` when setup or scanning fails.
+pub fn run_iterative_xdp_scan(
+    config: &mut Config,
+    source: DomainSource,
+    total_domains: usize,
+) -> Result<ScanResult, XdpScanError> {
+    if config.resolve_mode != "iterative" {
+        return Err(XdpScanError::Config(
+            "iterative AF_XDP scan requires -resolve-mode iterative".to_owned(),
+        ));
+    }
+    let engine = XdpDnsEngine::start(config, Ipv4Addr::new(198, 41, 0, 4))?;
+    let client = engine.client().ok_or_else(|| {
+        XdpScanError::Xdp("AF_XDP DNS engine did not expose a client".to_owned())
+    })?;
+    let resolver = Arc::new(IterativeResolver::with_client(
+        config,
+        Arc::new(client.clone()),
+    ));
+    resolver.start_background_address_workers();
+    let mut result = if iterative_evented_scan_enabled() {
+        run_evented_iterative_scan_with_resolver(
+            config,
+            source,
+            total_domains,
+            Arc::clone(&resolver),
+            &client,
+        )
+    } else {
+        run_iterative_scan_with_resolver(config, source, total_domains, Arc::clone(&resolver))
+    }
+    .map_err(|source| XdpScanError::Xdp(source.to_string()));
+    drop(resolver);
+    drop(client);
+    let stats = engine.shutdown();
+    if let Ok(scan) = &mut result {
+        scan.iterative.xdp_ring_records = stats.ring_records;
+        scan.iterative.xdp_malformed_records = stats.malformed_records;
+        scan.iterative.xdp_ring_drops = stats.ring_drops;
+        scan.iterative.xdp_filtered_responses = stats.filtered_responses;
+        scan.iterative.xdp_filter_mode = stats.filter_mode;
+        scan.iterative.xdp_stale_responses = stats.stale_responses;
+        scan.iterative.xdp_source_mismatches = stats.source_mismatches;
+        scan.iterative.xdp_question_mismatches = stats.question_mismatches;
+        scan.iterative.xdp_deferred_negative_responses = stats.deferred_negative_responses;
+        scan.iterative.xdp_returned_negative_responses = stats.returned_negative_responses;
+        scan.iterative.xdp_engine_requests = stats.engine_requests;
+        scan.iterative.xdp_engine_completions = stats.engine_completions;
+        scan.iterative.xdp_engine_expirations = stats.engine_expirations;
+        scan.iterative.xdp_engine_tx_drops = stats.engine_tx_drops;
+        scan.iterative.xdp_engine_pending_high_water = stats.engine_pending_high_water;
+        scan.iterative.xdp_engine_request_backlog_high_water =
+            stats.engine_request_backlog_high_water;
+        scan.iterative.xdp_engine_request_batch = stats.engine_request_batch;
+        scan.iterative.xdp_engine_loops = stats.engine_loops;
+        scan.iterative.xdp_engine_polls = stats.engine_polls;
+        scan.iterative.xdp_engine_submit_nanos = stats.engine_submit_nanos;
+        scan.iterative.xdp_engine_submit_max_nanos = stats.engine_submit_max_nanos;
+        scan.iterative.xdp_engine_submit_calls = stats.engine_submit_calls;
+        scan.iterative.xdp_engine_drain_nanos = stats.engine_drain_nanos;
+        scan.iterative.xdp_engine_drain_max_nanos = stats.engine_drain_max_nanos;
+        scan.iterative.xdp_engine_drain_calls = stats.engine_drain_calls;
+        scan.iterative.xdp_engine_parse_nanos = stats.engine_parse_nanos;
+        scan.iterative.xdp_engine_parse_max_nanos = stats.engine_parse_max_nanos;
+        scan.iterative.xdp_engine_parse_calls = stats.engine_parse_calls;
+        scan.iterative.xdp_engine_expire_nanos = stats.engine_expire_nanos;
+        scan.iterative.xdp_engine_expire_max_nanos = stats.engine_expire_max_nanos;
+        scan.iterative.xdp_engine_expire_calls = stats.engine_expire_calls;
+        scan.iterative.xdp_client_waits = stats.client_waits;
+        scan.iterative.xdp_client_wait_nanos = stats.client_wait_nanos;
+        scan.iterative.xdp_client_wait_max_nanos = stats.client_wait_max_nanos;
+        scan.iterative.xdp_client_wait_timeouts = stats.client_wait_timeouts;
+        scan.iterative.xdp_client_stale_responses = stats.client_stale_responses;
+        scan.iterative.xdp_client_spin_polls = stats.client_spin_polls;
+        scan.iterative.xdp_client_spin_hits = stats.client_spin_hits;
+        scan.iterative.xdp_client_spin_nanos = stats.client_spin_nanos;
+        scan.iterative.xdp_client_spin_max_nanos = stats.client_spin_max_nanos;
+        scan.iterative.xdp_client_send_wait_nanos = stats.client_send_wait_nanos;
+        scan.iterative.xdp_client_send_wait_max_nanos = stats.client_send_wait_max_nanos;
+    }
+    result
+}
+
+fn iterative_evented_scan_enabled() -> bool {
+    std::env::var("PUGDNS_EVENTED_ITERATIVE_SCAN")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn send_xdp_query(
+    socket: &mut netring::XdpSocket,
+    template: &PacketTemplate,
+    payload: &mut [u8],
+    frame: &mut [u8],
+    domain: &str,
+    server: Ipv4Addr,
+    source_port: u16,
+    dns_id: u16,
+    ip_id: u16,
+) -> Result<Option<usize>, XdpScanError> {
+    let frame_len = write_xdp_query_frame(
+        template,
+        payload,
+        frame,
+        domain,
+        server,
+        dns_id,
+        source_port,
+        ip_id,
+        DNS_QTYPE_A,
+        true,
+        true,
+    )?;
+    let queued = socket
+        .send(&frame[..frame_len])
+        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+    if queued {
+        return Ok(Some(frame_len));
+    }
+    socket
+        .flush()
+        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+    let queued = socket
+        .send(&frame[..frame_len])
+        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+    if queued { Ok(Some(frame_len)) } else { Ok(None) }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn write_xdp_query_frame(
+    template: &PacketTemplate,
+    payload: &mut [u8],
+    frame: &mut [u8],
+    domain: &str,
+    server: Ipv4Addr,
+    dns_id: u16,
+    source_port: u16,
+    ip_id: u16,
+    qtype: u16,
+    recursion_desired: bool,
+    edns_enabled: bool,
+) -> Result<usize, XdpScanError> {
+    let options = if edns_enabled {
+        QueryOptions::new(dns_id, qtype, recursion_desired, 1232)
+    } else {
+        QueryOptions::without_edns(dns_id, qtype, recursion_desired)
+    };
+    let payload_len = write_query_payload(
+        payload,
+        domain,
+        options,
+    )?;
+    let frame_len = template.write_dns_packet(
+        frame,
+        &payload[..payload_len],
+        PacketFields {
+            dst_ip: server.octets(),
+            src_port: source_port,
+            ip_id,
+            dns_id,
+            rewrite_dns_id: false,
+        },
+    )?;
+    Ok(frame_len)
+}
+
+fn drain_xdp_responses(
+    rx: &mut DnsRingProgram,
+    pending: &mut RecursivePendingMap,
+    writer: &crate::output::ResultWriterSender,
+    counters: &mut RunCounters,
+    network: &mut NetworkCounters,
+    resolver_lookup: &HashMap<Ipv4Addr, usize>,
+    resolver_pool: &mut RecursiveResolverPool,
+    ewma_alpha: f64,
+) -> Result<(), XdpScanError> {
+    let mut write_error = None;
+    let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
+    let mut completed_keys = Vec::new();
+    rx.drain_events(|event| {
+        let Some(event) = event else {
+            return;
+        };
+        let payload = event.payload;
+        if payload.len() < 2 {
+            return;
+        }
+        let dns_id = u16::from_be_bytes([payload[0], payload[1]]);
+        let key = active_query_key(event.dest_port, dns_id);
+        let Some(query) = pending.remove(&key) else {
+            return;
+        };
+        network.rx_packets += 1;
+        network.rx_bytes += payload.len() as u64;
+        match parse_message(&payload) {
+            Ok(message) => {
+                let resolver_index = resolver_lookup
+                    .get(&event.source_ip)
+                    .copied()
+                    .unwrap_or(query.server_index);
+                let sent_at = if Some(resolver_index) == query.previous_server_index {
+                    query.previous_sent_at.unwrap_or(query.sent_at)
+                } else {
+                    query.sent_at
+                };
+                resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
+                if resolver_index != query.server_index {
+                    resolver_pool.record_abandoned(query.server_index);
+                }
+                if deactivate_completed {
+                    completed_keys.push(key);
+                }
+                counters.successful += 1;
+                counters.processed += 1;
+                if let Err(source) = writer.send(WriterResult::new(query.domain, message)) {
+                    write_error = Some(source);
+                    return;
+                }
+            }
+            Err(_) => {
+                let mut query = query;
+                query.due = Instant::now();
+                query.timeout_recorded = false;
+                pending.insert(key, query);
+            }
+        }
+    });
+    if deactivate_completed {
+        for key in completed_keys {
+            rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
+        }
+    }
+    if let Some(source) = write_error {
+        return Err(source.into());
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn retry_due_queries(
+    config: &Config,
+    socket: &mut netring::XdpSocket,
+    rx: &mut DnsRingProgram,
+    template: &PacketTemplate,
+    nameservers: &[Ipv4Addr],
+    payload: &mut [u8],
+    frame: &mut [u8],
+    pending: &mut RecursivePendingMap,
+    network: &mut NetworkCounters,
+    counters: &mut RunCounters,
+    next_ip_id: &mut u16,
+    resolver_pool: &mut RecursiveResolverPool,
+    resolver_cursor: &mut usize,
+    retry_limit: usize,
+) -> Result<(), XdpScanError> {
+    let now = Instant::now();
+    let defer_due = now + Duration::from_millis(25);
+    let mut retries_sent = 0usize;
+    let due_keys = pending
+        .iter()
+        .filter_map(|(key, query)| if query.due <= now { Some(*key) } else { None })
+        .collect::<Vec<EngineQueryKey>>();
+    for key in due_keys {
+        let Some(query) = pending.get_mut(&key) else {
+            continue;
+        };
+        if query.attempts >= config.retries {
+            if !query.timeout_recorded {
+                resolver_pool.record_timeout(query.server_index, now, config.adaptive_ewma_alpha);
+            }
+            let removed = pending.remove(&key);
+            if removed.is_some() {
+                rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
+                counters.failed += 1;
+                counters.failed_timeout += 1;
+                counters.processed += 1;
+            }
+            continue;
+        }
+        if retries_sent >= retry_limit {
+            query.due = defer_due;
+            continue;
+        }
+        if !query.timeout_recorded {
+            resolver_pool.record_timeout(query.server_index, now, config.adaptive_ewma_alpha);
+            query.timeout_recorded = true;
+        }
+        let next_attempt = query.attempts + 1;
+        let next_server_index = select_recursive_resolver(
+            resolver_pool,
+            config,
+            resolver_cursor,
+            Some(query.server_index),
+            now,
+            true,
+        );
+        let server = nameservers[next_server_index];
+        let sent = send_xdp_query(
+            socket,
+            template,
+            payload,
+            frame,
+            &query.domain,
+            server,
+            engine_key_source_port(key),
+            engine_key_dns_id(key),
+            *next_ip_id,
+        )?;
+        if let Some(frame_len) = sent {
+            let sent_at = Instant::now();
+            query.previous_server_index = Some(query.server_index);
+            query.previous_sent_at = Some(query.sent_at);
+            query.attempts = next_attempt;
+            query.server_index = next_server_index;
+            query.due = sent_at + resolver_pool.retry_timeout(config, next_server_index);
+            query.sent_at = sent_at;
+            query.timeout_recorded = false;
+            resolver_pool.record_sent(next_server_index);
+            *next_ip_id = (*next_ip_id).wrapping_add(1);
+            network.tx_packets += 1;
+            network.tx_bytes += frame_len as u64;
+            retries_sent += 1;
+        } else {
+            network.tx_drops += 1;
+            query.due = Instant::now() + DEFAULT_DNS_RING_POLL_TIMEOUT;
+        }
+    }
+    Ok(())
+}
+
+fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
+    let socket = build_xdp_socket(config)?;
+    let rx = DnsRingProgram::attach(config)?;
+    Ok(XdpRuntime { rx, socket })
+}
+
+fn build_xdp_socket(config: &Config) -> Result<netring::XdpSocket, XdpScanError> {
+    validate_source_port_window()?;
+    XdpSocketBuilder::default()
+        .interface(&config.nic)
+        .queue_id(config.queue_id)
+        .frame_size(FRAME_SIZE)
+        .frame_count(XDP_FRAME_COUNT)
+        .mode(XdpMode::Tx)
+        .build()
+        .map_err(|source| XdpScanError::Xdp(source.to_string()))
+}
+
+struct XdpRuntime {
+    rx: DnsRingProgram,
+    socket: netring::XdpSocket,
+}
+
+struct DnsRingProgram {
+    _bpf: Ebpf,
+    _link: FdLink,
+    ring: RingBuf<MapData>,
+    drops: PerCpuArray<MapData, u64>,
+    filtered: PerCpuArray<MapData, u64>,
+    active: BpfHashMap<MapData, u32, u32>,
+    active_ports: BpfArray<MapData, u32>,
+    port_refcounts: Vec<u16>,
+    active_filter_mode: ActiveFilterMode,
+}
+
+impl DnsRingProgram {
+    fn attach(config: &Config) -> Result<Self, XdpScanError> {
+        let mut bpf = Ebpf::load(SELECTIVE_DNS_XDP_OBJECT).map_err(|source| {
+            XdpScanError::Xdp(format!("loading selective DNS XDP: {source}"))
+        })?;
+        let active_filter_mode = active_filter_mode(config);
+        let program_name = match active_filter_mode {
+            ActiveFilterMode::None => "xdp_sock_prog",
+            ActiveFilterMode::Hash => "xdp_sock_prog_active",
+            ActiveFilterMode::Port => "xdp_sock_prog_port_active",
+        };
+        let link = {
+            let program: &mut Xdp = bpf
+                .program_mut(program_name)
+                .ok_or_else(|| XdpScanError::Xdp(format!("missing {program_name}")))?
+                .try_into()
+                .map_err(|source: aya::programs::ProgramError| {
+                    XdpScanError::Xdp(source.to_string())
+                })?;
+            program
+                .load()
+                .map_err(|source| XdpScanError::Xdp(format!("loading XDP program: {source}")))?;
+            let link_id = program.attach(&config.nic, aya_xdp_flags(config)).map_err(|source| {
+                XdpScanError::Xdp(format!("attaching XDP program to {}: {source}", config.nic))
+            })?;
+            program
+                .take_link(link_id)
+                .map_err(|source| XdpScanError::Xdp(source.to_string()))?
+                .try_into()
+                .map_err(|source: aya::programs::links::LinkError| {
+                    XdpScanError::Xdp(source.to_string())
+                })?
+        };
+        let map = bpf
+            .take_map("events")
+            .ok_or_else(|| XdpScanError::Xdp("missing DNS ring buffer map".to_owned()))?;
+        let ring =
+            RingBuf::try_from(map).map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        let drops_map = bpf
+            .take_map("drops")
+            .ok_or_else(|| XdpScanError::Xdp("missing DNS drop counter map".to_owned()))?;
+        let drops = PerCpuArray::try_from(drops_map)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        let filtered_map = bpf
+            .take_map("filtered")
+            .ok_or_else(|| XdpScanError::Xdp("missing DNS filtered counter map".to_owned()))?;
+        let filtered = PerCpuArray::try_from(filtered_map)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        let active_map = bpf
+            .take_map("active_dns_queries")
+            .ok_or_else(|| XdpScanError::Xdp("missing active DNS query map".to_owned()))?;
+        let active = BpfHashMap::try_from(active_map)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        let active_ports_map = bpf
+            .take_map("active_dns_ports")
+            .ok_or_else(|| XdpScanError::Xdp("missing active DNS port map".to_owned()))?;
+        let active_ports = BpfArray::try_from(active_ports_map)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        Ok(Self {
+            _bpf: bpf,
+            _link: link,
+            ring,
+            drops,
+            filtered,
+            active,
+            active_ports,
+            port_refcounts: vec![0; usize::from(u16::MAX) + 1],
+            active_filter_mode,
+        })
+    }
+
+    fn drain_events<F>(&mut self, mut visit: F)
+    where
+        F: for<'event> FnMut(Option<DnsRingEvent<'event>>),
+    {
+        while let Some(event) = self.ring.next() {
+            visit(dns_event_from_ring_event(&event));
+        }
+    }
+
+    fn poll(&self, timeout: Duration) {
+        let millis = if timeout == Duration::ZERO {
+            0
+        } else {
+            timeout.as_millis().clamp(1, i32::MAX as u128) as i32
+        };
+        let mut pollfd = libc::pollfd {
+            fd: self.ring.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if result >= 0 {
+                return;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return;
+            }
+        }
+    }
+
+    fn ring_drops(&self) -> u64 {
+        self.drops
+            .get(&0, 0)
+            .map(|values| values.iter().copied().sum())
+            .unwrap_or(0)
+    }
+
+    fn filtered_responses(&self) -> u64 {
+        self.filtered
+            .get(&0, 0)
+            .map(|values| values.iter().copied().sum())
+            .unwrap_or(0)
+    }
+
+    fn activate_query(&mut self, source_port: u16, dns_id: u16) -> Result<(), XdpScanError> {
+        match self.active_filter_mode {
+            ActiveFilterMode::None => Ok(()),
+            ActiveFilterMode::Hash => {
+                let key = active_query_key(source_port, dns_id);
+                self.active
+                    .insert(key, 1u32, 0)
+                    .map_err(|source| XdpScanError::Xdp(source.to_string()))
+            }
+            ActiveFilterMode::Port => {
+                let count = &mut self.port_refcounts[usize::from(source_port)];
+                *count = count.saturating_add(1);
+                if *count == 1 {
+                    self.active_ports
+                        .set(u32::from(source_port), 1u32, 0)
+                        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn deactivate_query(&mut self, source_port: u16, dns_id: u16) {
+        match self.active_filter_mode {
+            ActiveFilterMode::None => {}
+            ActiveFilterMode::Hash => {
+                let key = active_query_key(source_port, dns_id);
+                let _ = self.active.remove(&key);
+            }
+            ActiveFilterMode::Port => {
+                let count = &mut self.port_refcounts[usize::from(source_port)];
+                if *count == 0 {
+                    return;
+                }
+                *count -= 1;
+                if *count == 0 {
+                    let _ = self.active_ports.set(u32::from(source_port), 0u32, 0);
+                }
+            }
+        }
+    }
+}
+
+fn aya_xdp_flags(config: &Config) -> AyaXdpFlags {
+    match config.xdp_mode.as_str() {
+        "driver" => AyaXdpFlags::DRV_MODE,
+        "generic" | "auto" => AyaXdpFlags::SKB_MODE,
+        _ => AyaXdpFlags::SKB_MODE,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveFilterMode {
+    None,
+    Hash,
+    Port,
+}
+
+impl ActiveFilterMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Hash => "hash",
+            Self::Port => "port",
+        }
+    }
+}
+
+fn active_filter_mode(config: &Config) -> ActiveFilterMode {
+    if config.resolve_mode != "iterative" {
+        return ActiveFilterMode::None;
+    }
+    if port_filter_enabled() {
+        return ActiveFilterMode::Port;
+    }
+    if experimental_active_filter_enabled() {
+        return ActiveFilterMode::Hash;
+    }
+    ActiveFilterMode::None
+}
+
+fn port_filter_enabled() -> bool {
+    match std::env::var("PUGDNS_XDP_PORT_FILTER") {
+        Ok(value) => !matches!(value.as_str(), "0" | "false" | "FALSE" | "no" | "off"),
+        Err(_) => false,
+    }
+}
+
+fn experimental_active_filter_enabled() -> bool {
+    match std::env::var("PUGDNS_XDP_ACTIVE_FILTER") {
+        Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+struct DnsRingEvent<'a> {
+    source_ip: Ipv4Addr,
+    dest_port: u16,
+    payload: &'a [u8],
+}
+
+fn dns_event_from_ring_event(event: &[u8]) -> Option<DnsRingEvent<'_>> {
+    if event.len() < DNS_RING_META_LEN {
+        return None;
+    }
+    let dest_port = u16::from_ne_bytes([event[2], event[3]]);
+    let payload_size = u16::from_ne_bytes([event[4], event[5]]) as usize;
+    let payload_end = DNS_RING_META_LEN.checked_add(payload_size)?;
+    if payload_size == 0 || payload_end > event.len() {
+        return None;
+    }
+    Some(DnsRingEvent {
+        source_ip: Ipv4Addr::new(event[8], event[9], event[10], event[11]),
+        dest_port,
+        payload: &event[DNS_RING_META_LEN..payload_end],
+    })
+}
+
+fn next_available_recursive_key(
+    pending: &RecursivePendingMap,
+    next_dns_id: &mut u16,
+    next_source_port: &mut u16,
+) -> EngineQueryKey {
+    loop {
+        let dns_id = *next_dns_id;
+        *next_dns_id = next_dns_id.wrapping_add(1);
+        if *next_dns_id == 0 {
+            *next_dns_id = 1;
+        }
+
+        let source_port = *next_source_port;
+        *next_source_port = next_dns_source_port(source_port);
+
+        let key = active_query_key(source_port, dns_id);
+        if dns_id != 0 && !pending.contains_key(&key) {
+            return key;
+        }
+    }
+}
+
+fn active_query_key(source_port: u16, dns_id: u16) -> u32 {
+    (u32::from(source_port) << 16) | u32::from(dns_id)
+}
+
+fn next_dns_source_port(source_port: u16) -> u16 {
+    if source_port < PUGDNS_MAX_DNS_SOURCE_PORT {
+        source_port + 1
+    } else {
+        PUGDNS_MIN_DNS_SOURCE_PORT
+    }
+}
+
+fn validate_source_port_window() -> Result<(), XdpScanError> {
+    let text = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").map_err(|source| {
+        XdpScanError::Network(format!(
+            "reading /proc/sys/net/ipv4/ip_local_port_range: {source}"
+        ))
+    })?;
+    let fields = text.split_whitespace().collect::<Vec<&str>>();
+    if fields.len() != 2 {
+        return Err(XdpScanError::Network(
+            "invalid /proc/sys/net/ipv4/ip_local_port_range".to_owned(),
+        ));
+    }
+    let local_min = fields[0].parse::<u16>().map_err(|_| {
+        XdpScanError::Network("invalid local ephemeral port minimum".to_owned())
+    })?;
+    let local_max = fields[1].parse::<u16>().map_err(|_| {
+        XdpScanError::Network("invalid local ephemeral port maximum".to_owned())
+    })?;
+    if ranges_overlap(
+        local_min,
+        local_max,
+        PUGDNS_MIN_DNS_SOURCE_PORT,
+        PUGDNS_MAX_DNS_SOURCE_PORT,
+    ) {
+        return Err(XdpScanError::Network(format!(
+            "refusing to attach AF_XDP: Linux ephemeral UDP range {local_min}-{local_max} \
+             overlaps pugdns DNS source port window {PUGDNS_MIN_DNS_SOURCE_PORT}-\
+             {PUGDNS_MAX_DNS_SOURCE_PORT}"
+        )));
+    }
+    Ok(())
+}
+
+fn ranges_overlap(left_min: u16, left_max: u16, right_min: u16, right_max: u16) -> bool {
+    left_min <= right_max && right_min <= left_max
+}
+
+#[derive(Debug, Clone)]
+struct PendingQuery {
+    domain: String,
+    server_index: usize,
+    attempts: usize,
+    due: Instant,
+    sent_at: Instant,
+    timeout_recorded: bool,
+    previous_server_index: Option<usize>,
+    previous_sent_at: Option<Instant>,
+}
+
+type RecursivePendingMap = HashMap<EngineQueryKey, PendingQuery, BuildIdentityHasher>;
+
+#[derive(Debug, Clone, Copy)]
+struct RecursiveResolverState {
+    sent: u64,
+    answers: u64,
+    timeouts: u64,
+    in_flight: u64,
+    consecutive_timeouts: u32,
+    srtt: Option<Duration>,
+    rtt_variance_nanos: f64,
+    ewma_success: f64,
+    dead_until: Option<Instant>,
+}
+
+struct RecursiveResolverPool {
+    states: Vec<RecursiveResolverState>,
+    total_in_flight: u64,
+    total_selections: u64,
+}
+
+impl RecursiveResolverPool {
+    fn new(len: usize) -> Self {
+        Self {
+            states: vec![RecursiveResolverState::new(); len],
+            total_in_flight: 0,
+            total_selections: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    fn state(&self, index: usize) -> Option<&RecursiveResolverState> {
+        self.states.get(index)
+    }
+
+    fn record_sent(&mut self, index: usize) {
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        state.sent = state.sent.saturating_add(1);
+        state.in_flight = state.in_flight.saturating_add(1);
+        self.total_in_flight = self.total_in_flight.saturating_add(1);
+        self.total_selections = self.total_selections.saturating_add(1);
+    }
+
+    fn record_success(&mut self, index: usize, sample: Duration, alpha: f64) {
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        state.answers = state.answers.saturating_add(1);
+        recursive_record_abandoned(state, &mut self.total_in_flight);
+        state.consecutive_timeouts = 0;
+        state.dead_until = None;
+        state.ewma_success = recursive_ewma(state.ewma_success, 1.0, alpha);
+        let sample_nanos = duration_nanos_f64(sample);
+        if let Some(current) = state.srtt {
+            let current_nanos = duration_nanos_f64(current);
+            let delta = sample_nanos - current_nanos;
+            state.rtt_variance_nanos =
+                recursive_ewma(state.rtt_variance_nanos, delta * delta, alpha);
+        }
+        state.srtt = Some(match state.srtt {
+            Some(current) => recursive_weighted_duration(current, sample, alpha),
+            None => sample,
+        });
+    }
+
+    fn record_timeout(&mut self, index: usize, now: Instant, alpha: f64) {
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        state.timeouts = state.timeouts.saturating_add(1);
+        recursive_record_abandoned(state, &mut self.total_in_flight);
+        state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
+        state.ewma_success = recursive_ewma(state.ewma_success, 0.0, alpha);
+        if state.consecutive_timeouts >= 3 {
+            let failures = u64::from(state.consecutive_timeouts);
+            let cooldown_ms = failures.saturating_mul(failures).saturating_mul(25).min(2_000);
+            let cooldown = Duration::from_millis(cooldown_ms);
+            state.dead_until = Some(now + cooldown);
+        }
+    }
+
+    fn record_abandoned(&mut self, index: usize) {
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        recursive_record_abandoned(state, &mut self.total_in_flight);
+    }
+
+    fn retry_timeout(&self, config: &Config, index: usize) -> Duration {
+        recursive_retry_timeout(config, self.state(index))
+    }
+}
+
+impl RecursiveResolverState {
+    fn new() -> Self {
+        Self {
+            sent: 0,
+            answers: 0,
+            timeouts: 0,
+            in_flight: 0,
+            consecutive_timeouts: 0,
+            srtt: None,
+            rtt_variance_nanos: 0.0,
+            ewma_success: 0.5,
+            dead_until: None,
+        }
+    }
+}
+
+fn select_recursive_resolver(
+    pool: &RecursiveResolverPool,
+    config: &Config,
+    cursor: &mut usize,
+    avoid: Option<usize>,
+    now: Instant,
+    retry: bool,
+) -> usize {
+    if pool.len() == 0 {
+        return 0;
+    }
+
+    if !config.adaptive_traffic {
+        for _ in 0..pool.len() {
+            let index = next_recursive_candidate(cursor, pool.len());
+            if Some(index) != avoid || pool.len() == 1 {
+                return index;
+            }
+        }
+        return next_recursive_candidate(cursor, pool.len());
+    }
+    let mut best_index = None;
+    let mut best_score = f64::NEG_INFINITY;
+    let samples = pool.len().min(recursive_resolver_selection_power(config));
+    for _ in 0..samples {
+        let index = next_recursive_candidate(cursor, pool.len());
+        if Some(index) == avoid && pool.len() > 1 {
+            continue;
+        }
+        let score = recursive_resolver_score(pool, config, index, now, retry);
+        if score > best_score {
+            best_index = Some(index);
+            best_score = score;
+        }
+    }
+
+    best_index
+        .or_else(|| lowest_recursive_pressure_index(pool, avoid, now, true))
+        .or_else(|| lowest_recursive_pressure_index(pool, avoid, now, false))
+        .unwrap_or_else(|| next_recursive_candidate(cursor, pool.len()))
+}
+
+fn next_recursive_candidate(cursor: &mut usize, len: usize) -> usize {
+    *cursor = cursor.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    ((*cursor >> 16) ^ *cursor) % len
+}
+
+fn lowest_recursive_pressure_index(
+    pool: &RecursiveResolverPool,
+    avoid: Option<usize>,
+    now: Instant,
+    honor_cooldown: bool,
+) -> Option<usize> {
+    let mut best_index = None;
+    let mut best_in_flight = u64::MAX;
+    for (index, state) in pool.states.iter().enumerate() {
+        if Some(index) == avoid && pool.len() > 1 {
+            continue;
+        }
+        if honor_cooldown && matches!(state.dead_until, Some(dead_until) if dead_until > now) {
+            continue;
+        }
+        if state.in_flight < best_in_flight {
+            best_index = Some(index);
+            best_in_flight = state.in_flight;
+        }
+    }
+    best_index
+}
+
+fn recursive_resolver_score(
+    pool: &RecursiveResolverPool,
+    config: &Config,
+    index: usize,
+    now: Instant,
+    retry: bool,
+) -> f64 {
+    let Some(state) = pool.state(index) else {
+        return f64::NEG_INFINITY;
+    };
+    if matches!(state.dead_until, Some(dead_until) if dead_until > now) {
+        return f64::NEG_INFINITY;
+    }
+
+    let finished = state.answers + state.timeouts;
+    let success_rate = if finished == 0 {
+        0.5
+    } else {
+        state.answers as f64 / finished as f64
+    };
+    let ewma_success = if state.ewma_success == 0.0 {
+        success_rate
+    } else {
+        state.ewma_success
+    };
+    let rtt_penalty = state
+        .srtt
+        .map(|duration| duration.as_secs_f64().min(2.5))
+        .unwrap_or(0.0);
+    let average_in_flight = (pool.total_in_flight as f64 / pool.len() as f64).max(1.0);
+    let in_flight_ratio = state.in_flight as f64 / average_in_flight;
+    let mut in_flight_penalty = (state.in_flight as f64).ln_1p() * 0.015;
+    if in_flight_ratio > 1.5 {
+        in_flight_penalty += (in_flight_ratio - 1.5) * 0.10;
+    }
+    let mut exploration_bonus = 0.35 / ((state.sent + 1) as f64).sqrt();
+    let mut exploration_weight = 1.0;
+    if config.adaptive_resolver_ucb {
+        let total = if pool.total_selections == 0 {
+            pool.len() as u64 + 1
+        } else {
+            pool.total_selections
+        };
+        exploration_bonus = (((total + 1) as f64).ln() / (state.sent + 1) as f64).sqrt();
+        exploration_weight = match config.adaptive_goal.as_str() {
+            "throughput" => 0.20,
+            "yield" => 0.35,
+            _ => 0.25,
+        } * recursive_resolver_ucb_scale(pool.len());
+    }
+    let mut failure_penalty = f64::from(state.consecutive_timeouts) * 0.15;
+    if retry {
+        failure_penalty *= 1.5;
+    }
+
+    match config.adaptive_goal.as_str() {
+        "throughput" => {
+            (2.5 * ewma_success) + (1.5 * success_rate)
+                + (exploration_weight * exploration_bonus)
+                - (0.5 * rtt_penalty)
+                - in_flight_penalty
+                - (0.5 * failure_penalty)
+        }
+        "yield" => {
+            (4.0 * ewma_success) + (3.0 * success_rate)
+                + (exploration_weight * exploration_bonus)
+                - rtt_penalty
+                - in_flight_penalty
+                - failure_penalty
+        }
+        _ => {
+            (3.0 * ewma_success) + (2.0 * success_rate)
+                + (exploration_weight * exploration_bonus)
+                - (0.75 * rtt_penalty)
+                - in_flight_penalty
+                - failure_penalty
+        }
+    }
+}
+
+fn recursive_resolver_selection_power(config: &Config) -> usize {
+    if config.adaptive_goal == "yield" {
+        6
+    } else {
+        RECURSIVE_RESOLVER_SELECTION_POWER
+    }
+}
+
+fn recursive_inflight_limit(config: &Config, resolver_count: usize) -> usize {
+    let configured = config.inflight_limit.min(MAX_RECURSIVE_PENDING_QUERIES);
+    if !config.adaptive_traffic || resolver_count == 0 {
+        return configured;
+    }
+    let pool_cap = resolver_count.saturating_mul(8192).max(MAX_PENDING_DNS_IDS);
+    configured.min(pool_cap)
+}
+
+fn recursive_retry_limit(config: &Config, inflight_limit: usize) -> usize {
+    if !config.adaptive_traffic {
+        return usize::MAX;
+    }
+    let divisor = match config.adaptive_goal.as_str() {
+        "throughput" => 4,
+        "yield" => 16,
+        _ => 8,
+    };
+    let limit = inflight_limit / divisor;
+    limit.clamp(1024, 65_536)
+}
+
+fn recursive_resolver_ucb_scale(count: usize) -> f64 {
+    if count <= 1 {
+        return 0.0;
+    }
+    ((count as f64).ln() / 4096.0_f64.ln()).clamp(0.20, 1.0)
+}
+
+fn recursive_record_abandoned(state: &mut RecursiveResolverState, total_in_flight: &mut u64) {
+    if state.in_flight > 0 {
+        state.in_flight -= 1;
+        if *total_in_flight > 0 {
+            *total_in_flight -= 1;
+        }
+    }
+}
+
+fn recursive_retry_timeout(config: &Config, state: Option<&RecursiveResolverState>) -> Duration {
+    let Some(state) = state else {
+        return config.retry_timeout;
+    };
+    let Some(srtt) = state.srtt else {
+        return config.retry_timeout;
+    };
+    if !config.adaptive_traffic || !config.adaptive_dynamic_retry {
+        return config.retry_timeout;
+    }
+    let mut timeout_nanos = duration_nanos_f64(srtt) * config.adaptive_retry_rtt_scale;
+    if config.adaptive_retry_variance && state.rtt_variance_nanos > 0.0 {
+        let variance_bound = duration_nanos_f64(srtt) + (2.0 * state.rtt_variance_nanos.sqrt());
+        timeout_nanos = timeout_nanos.max(variance_bound);
+    }
+    let min_nanos = duration_nanos_f64(config.adaptive_min_retry);
+    let max_nanos = duration_nanos_f64(config.adaptive_max_retry);
+    let capped = timeout_nanos.clamp(min_nanos, max_nanos).min(u64::MAX as f64);
+    Duration::from_nanos(capped as u64)
+}
+
+fn recursive_weighted_duration(current: Duration, sample: Duration, alpha: f64) -> Duration {
+    let nanos = recursive_ewma(duration_nanos_f64(current), duration_nanos_f64(sample), alpha);
+    let capped = nanos.min(u64::MAX as f64);
+    Duration::from_nanos(capped as u64)
+}
+
+fn recursive_ewma(current: f64, sample: f64, alpha: f64) -> f64 {
+    if current == 0.0 {
+        sample
+    } else {
+        (alpha * sample) + ((1.0 - alpha) * current)
+    }
+}
+
+fn duration_nanos_f64(duration: Duration) -> f64 {
+    duration.as_nanos().min(u128::from(u64::MAX)) as f64
+}
+
+fn record_atomic_duration(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
+    let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+    total.fetch_add(nanos, Ordering::Relaxed);
+    atomic_max(max, nanos);
+}
+
+fn record_atomic_timed_call(
+    total: &AtomicU64,
+    max: &AtomicU64,
+    calls: &AtomicU64,
+    duration: Duration,
+) {
+    record_atomic_duration(total, max, duration);
+    calls.fetch_add(1, Ordering::Relaxed);
+}
+
+fn atomic_max(target: &AtomicU64, value: u64) {
+    let mut current = target.load(Ordering::Relaxed);
+    while value > current {
+        match target.compare_exchange_weak(
+            current,
+            value,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Background AF_XDP DNS query engine.
+pub struct XdpDnsEngine {
+    sender: Option<Sender<XdpEngineRequest>>,
+    handle: Option<JoinHandle<()>>,
+    timeout: Duration,
+    stats: Arc<XdpEngineStats>,
+    timings_enabled: bool,
+    filter_mode: ActiveFilterMode,
+    client_spin: Duration,
+}
+
+impl XdpDnsEngine {
+    /// Start an AF_XDP DNS engine.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Runtime config.
+    /// * `mac_target` - IP used to resolve the destination MAC or gateway MAC.
+    ///
+    /// # Returns
+    ///
+    /// Running engine with a cloneable client handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns `XdpScanError` if AF_XDP or network identity setup fails.
+    pub fn start(config: &Config, mac_target: Ipv4Addr) -> Result<Self, XdpScanError> {
+        let network_identity = NetworkIdentity::discover(config, mac_target)?;
+        let template = PacketTemplate::new(
+            network_identity.src_ip.octets(),
+            network_identity.src_mac,
+            network_identity.dst_mac,
+        );
+        let runtime = build_xdp_runtime(config)?;
+        let filter_mode = runtime.rx.active_filter_mode;
+        let (sender, receiver) =
+            bounded::<XdpEngineRequest>(config.inflight_limit.clamp(1024, 65_536));
+        let timeout = if config.resolve_mode == "iterative" {
+            config.iterative_timeout
+        } else {
+            config.retry_timeout
+        };
+        let hedge_delay = config.iterative_hedge_delay;
+        let hedge_initial_servers = config.iterative_hedge_initial_servers.max(1);
+        let timings_enabled = config.perf_timings;
+        let stats = Arc::new(XdpEngineStats::default());
+        let engine_stats = Arc::clone(&stats);
+        let handle = thread::spawn(move || {
+            run_xdp_engine(
+                runtime,
+                template,
+                receiver,
+                timeout,
+                hedge_delay,
+                hedge_initial_servers,
+                engine_stats,
+                timings_enabled,
+            );
+        });
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+            timeout,
+            stats,
+            timings_enabled,
+            filter_mode,
+            client_spin: config.iterative_xdp_client_spin,
+        })
+    }
+
+    /// Return a cloneable DNS client handle.
+    ///
+    /// # Returns
+    ///
+    /// AF_XDP DNS client.
+    pub fn client(&self) -> Option<XdpDnsClient> {
+        self.sender.as_ref().map(|sender| {
+            let (event_response_tx, event_response_rx) = unbounded();
+            XdpDnsClient {
+                sender: sender.clone(),
+                timeout: self.timeout,
+                stats: Arc::clone(&self.stats),
+                timings_enabled: self.timings_enabled,
+                client_spin: self.client_spin,
+                event_response_tx,
+                event_response_rx,
+                next_event_sequence: Arc::new(AtomicU64::new(1)),
+            }
+        })
+    }
+
+    /// Stop the engine, wait for its thread, and return final counters.
+    fn shutdown(mut self) -> XdpEngineSnapshot {
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let mut snapshot = self.stats.snapshot();
+        snapshot.filter_mode = self.filter_mode.as_str();
+        snapshot
+    }
+}
+
+#[derive(Debug, Default)]
+struct XdpEngineStats {
+    ring_records: AtomicU64,
+    malformed_records: AtomicU64,
+    ring_drops: AtomicU64,
+    filtered_responses: AtomicU64,
+    stale_responses: AtomicU64,
+    source_mismatches: AtomicU64,
+    question_mismatches: AtomicU64,
+    deferred_negative_responses: AtomicU64,
+    returned_negative_responses: AtomicU64,
+    engine_requests: AtomicU64,
+    engine_completions: AtomicU64,
+    engine_expirations: AtomicU64,
+    engine_tx_drops: AtomicU64,
+    engine_pending_high_water: AtomicU64,
+    engine_request_backlog_high_water: AtomicU64,
+    engine_request_batch: AtomicU64,
+    engine_loops: AtomicU64,
+    engine_polls: AtomicU64,
+    engine_submit_nanos: AtomicU64,
+    engine_submit_max_nanos: AtomicU64,
+    engine_submit_calls: AtomicU64,
+    engine_drain_nanos: AtomicU64,
+    engine_drain_max_nanos: AtomicU64,
+    engine_drain_calls: AtomicU64,
+    engine_parse_nanos: AtomicU64,
+    engine_parse_max_nanos: AtomicU64,
+    engine_parse_calls: AtomicU64,
+    engine_expire_nanos: AtomicU64,
+    engine_expire_max_nanos: AtomicU64,
+    engine_expire_calls: AtomicU64,
+    client_waits: AtomicU64,
+    client_wait_nanos: AtomicU64,
+    client_wait_max_nanos: AtomicU64,
+    client_wait_timeouts: AtomicU64,
+    client_stale_responses: AtomicU64,
+    client_spin_polls: AtomicU64,
+    client_spin_hits: AtomicU64,
+    client_spin_nanos: AtomicU64,
+    client_spin_max_nanos: AtomicU64,
+    client_send_wait_nanos: AtomicU64,
+    client_send_wait_max_nanos: AtomicU64,
+}
+
+impl XdpEngineStats {
+    fn snapshot(&self) -> XdpEngineSnapshot {
+        XdpEngineSnapshot {
+            ring_records: self.ring_records.load(Ordering::Relaxed),
+            malformed_records: self.malformed_records.load(Ordering::Relaxed),
+            ring_drops: self.ring_drops.load(Ordering::Relaxed),
+            filtered_responses: self.filtered_responses.load(Ordering::Relaxed),
+            filter_mode: "none",
+            stale_responses: self.stale_responses.load(Ordering::Relaxed),
+            source_mismatches: self.source_mismatches.load(Ordering::Relaxed),
+            question_mismatches: self.question_mismatches.load(Ordering::Relaxed),
+            deferred_negative_responses: self.deferred_negative_responses.load(Ordering::Relaxed),
+            returned_negative_responses: self.returned_negative_responses.load(Ordering::Relaxed),
+            engine_requests: self.engine_requests.load(Ordering::Relaxed),
+            engine_completions: self.engine_completions.load(Ordering::Relaxed),
+            engine_expirations: self.engine_expirations.load(Ordering::Relaxed),
+            engine_tx_drops: self.engine_tx_drops.load(Ordering::Relaxed),
+            engine_pending_high_water: self.engine_pending_high_water.load(Ordering::Relaxed)
+                as usize,
+            engine_request_backlog_high_water: self
+                .engine_request_backlog_high_water
+                .load(Ordering::Relaxed) as usize,
+            engine_request_batch: self.engine_request_batch.load(Ordering::Relaxed) as usize,
+            engine_loops: self.engine_loops.load(Ordering::Relaxed),
+            engine_polls: self.engine_polls.load(Ordering::Relaxed),
+            engine_submit_nanos: self.engine_submit_nanos.load(Ordering::Relaxed),
+            engine_submit_max_nanos: self.engine_submit_max_nanos.load(Ordering::Relaxed),
+            engine_submit_calls: self.engine_submit_calls.load(Ordering::Relaxed),
+            engine_drain_nanos: self.engine_drain_nanos.load(Ordering::Relaxed),
+            engine_drain_max_nanos: self.engine_drain_max_nanos.load(Ordering::Relaxed),
+            engine_drain_calls: self.engine_drain_calls.load(Ordering::Relaxed),
+            engine_parse_nanos: self.engine_parse_nanos.load(Ordering::Relaxed),
+            engine_parse_max_nanos: self.engine_parse_max_nanos.load(Ordering::Relaxed),
+            engine_parse_calls: self.engine_parse_calls.load(Ordering::Relaxed),
+            engine_expire_nanos: self.engine_expire_nanos.load(Ordering::Relaxed),
+            engine_expire_max_nanos: self.engine_expire_max_nanos.load(Ordering::Relaxed),
+            engine_expire_calls: self.engine_expire_calls.load(Ordering::Relaxed),
+            client_waits: self.client_waits.load(Ordering::Relaxed),
+            client_wait_nanos: self.client_wait_nanos.load(Ordering::Relaxed),
+            client_wait_max_nanos: self.client_wait_max_nanos.load(Ordering::Relaxed),
+            client_wait_timeouts: self.client_wait_timeouts.load(Ordering::Relaxed),
+            client_stale_responses: self.client_stale_responses.load(Ordering::Relaxed),
+            client_spin_polls: self.client_spin_polls.load(Ordering::Relaxed),
+            client_spin_hits: self.client_spin_hits.load(Ordering::Relaxed),
+            client_spin_nanos: self.client_spin_nanos.load(Ordering::Relaxed),
+            client_spin_max_nanos: self.client_spin_max_nanos.load(Ordering::Relaxed),
+            client_send_wait_nanos: self.client_send_wait_nanos.load(Ordering::Relaxed),
+            client_send_wait_max_nanos: self
+                .client_send_wait_max_nanos
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct EngineRuntimeCounters {
+    ring_records: u64,
+    malformed_records: u64,
+    stale_responses: u64,
+    source_mismatches: u64,
+    question_mismatches: u64,
+    deferred_negative_responses: u64,
+    returned_negative_responses: u64,
+}
+
+impl EngineRuntimeCounters {
+    fn publish(&self, stats: &XdpEngineStats) {
+        stats.ring_records.store(self.ring_records, Ordering::Relaxed);
+        stats
+            .malformed_records
+            .store(self.malformed_records, Ordering::Relaxed);
+        stats
+            .stale_responses
+            .store(self.stale_responses, Ordering::Relaxed);
+        stats
+            .source_mismatches
+            .store(self.source_mismatches, Ordering::Relaxed);
+        stats
+            .question_mismatches
+            .store(self.question_mismatches, Ordering::Relaxed);
+        stats.deferred_negative_responses.store(
+            self.deferred_negative_responses,
+            Ordering::Relaxed,
+        );
+        stats.returned_negative_responses.store(
+            self.returned_negative_responses,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct XdpEngineSnapshot {
+    ring_records: u64,
+    malformed_records: u64,
+    ring_drops: u64,
+    filtered_responses: u64,
+    filter_mode: &'static str,
+    stale_responses: u64,
+    source_mismatches: u64,
+    question_mismatches: u64,
+    deferred_negative_responses: u64,
+    returned_negative_responses: u64,
+    engine_requests: u64,
+    engine_completions: u64,
+    engine_expirations: u64,
+    engine_tx_drops: u64,
+    engine_pending_high_water: usize,
+    engine_request_backlog_high_water: usize,
+    engine_request_batch: usize,
+    engine_loops: u64,
+    engine_polls: u64,
+    engine_submit_nanos: u64,
+    engine_submit_max_nanos: u64,
+    engine_submit_calls: u64,
+    engine_drain_nanos: u64,
+    engine_drain_max_nanos: u64,
+    engine_drain_calls: u64,
+    engine_parse_nanos: u64,
+    engine_parse_max_nanos: u64,
+    engine_parse_calls: u64,
+    engine_expire_nanos: u64,
+    engine_expire_max_nanos: u64,
+    engine_expire_calls: u64,
+    client_waits: u64,
+    client_wait_nanos: u64,
+    client_wait_max_nanos: u64,
+    client_wait_timeouts: u64,
+    client_stale_responses: u64,
+    client_spin_polls: u64,
+    client_spin_hits: u64,
+    client_spin_nanos: u64,
+    client_spin_max_nanos: u64,
+    client_send_wait_nanos: u64,
+    client_send_wait_max_nanos: u64,
+}
+
+/// Cloneable AF_XDP DNS client used by the iterative resolver.
+#[derive(Clone)]
+pub struct XdpDnsClient {
+    sender: Sender<XdpEngineRequest>,
+    timeout: Duration,
+    stats: Arc<XdpEngineStats>,
+    timings_enabled: bool,
+    client_spin: Duration,
+    event_response_tx: Sender<XdpEngineResponse>,
+    event_response_rx: Receiver<XdpEngineResponse>,
+    next_event_sequence: Arc<AtomicU64>,
+}
+
+/// Submitted AF_XDP query handle for future evented iterative resolvers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpSubmittedQuery {
+    sequence: u64,
+    submitted_at: Instant,
+    timeout: Duration,
+}
+
+impl XdpSubmittedQuery {
+    /// Return the engine response sequence for this submitted query.
+    ///
+    /// # Returns
+    ///
+    /// Monotonic non-zero sequence used to match completions.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Return the local submission timestamp.
+    ///
+    /// # Returns
+    ///
+    /// The instant just before the request was queued to the AF_XDP engine.
+    pub fn submitted_at(&self) -> Instant {
+        self.submitted_at
+    }
+
+    /// Return the engine-side timeout requested for this query.
+    ///
+    /// # Returns
+    ///
+    /// Per-query timeout supplied at submission.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+/// Completed AF_XDP query returned by the evented response drain.
+#[derive(Debug)]
+pub struct XdpCompletedQuery {
+    /// Response sequence matching `XdpSubmittedQuery::sequence`.
+    pub sequence: u64,
+    /// DNS response or resolver transport error.
+    pub result: Result<ResolveOutcome, ResolveError>,
+}
+
+struct XdpClientResponseChannel {
+    sender: Sender<XdpEngineResponse>,
+    receiver: Receiver<XdpEngineResponse>,
+    next_sequence: u64,
+}
+
+fn new_blocking_response_channel() -> XdpClientResponseChannel {
+    let (sender, receiver) = bounded(BLOCKING_RESPONSE_CHANNEL_CAPACITY);
+    XdpClientResponseChannel {
+        sender,
+        receiver,
+        next_sequence: 1,
+    }
+}
+
+impl DnsQueryClient for XdpDnsClient {
+    fn query_many(
+        &self,
+        servers: &[Ipv4Addr],
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        self.query_many_with_timeout(servers, qname, qtype, recursion_desired, self.timeout)
+    }
+
+    fn query_many_with_timeout(
+        &self,
+        servers: &[Ipv4Addr],
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        self.query_many_owned_with_timeout(
+            ServerBatch::from_slice(servers),
+            qname,
+            qtype,
+            recursion_desired,
+            timeout,
+        )
+    }
+
+    fn query_many_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        self.query_many_prepared_owned_with_timeout(
+            servers,
+            normalize_dns_name(qname),
+            qtype,
+            recursion_desired,
+            timeout,
+            true,
+        )
+    }
+
+    fn query_many_normalized_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        self.query_many_prepared_owned_with_timeout(
+            servers,
+            qname.to_owned(),
+            qtype,
+            recursion_desired,
+            timeout,
+            true,
+        )
+    }
+
+    fn query_many_normalized_owned_plain_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        self.query_many_prepared_owned_with_timeout(
+            servers,
+            qname.to_owned(),
+            qtype,
+            recursion_desired,
+            timeout,
+            false,
+        )
+    }
+}
+
+impl EventedDnsQueryClient for XdpDnsClient {
+    fn submit_many_normalized_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<EventedAuthorityHandle, ResolveError> {
+        XdpDnsClient::submit_many_normalized_owned_with_timeout(
+            self,
+            servers,
+            qname,
+            qtype,
+            recursion_desired,
+            timeout,
+        )
+        .map(|submitted| EventedAuthorityHandle::new(submitted.sequence()))
+    }
+
+    fn submit_many_normalized_owned_plain_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<EventedAuthorityHandle, ResolveError> {
+        XdpDnsClient::submit_many_normalized_owned_plain_with_timeout(
+            self,
+            servers,
+            qname,
+            qtype,
+            recursion_desired,
+            timeout,
+        )
+        .map(|submitted| EventedAuthorityHandle::new(submitted.sequence()))
+    }
+
+    fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+        XdpDnsClient::try_recv_evented(self).map(|completion| EventedQueryCompletion {
+            sequence: completion.sequence,
+            result: completion.result,
+        })
+    }
+}
+
+impl XdpDnsClient {
+    /// Submit one normalized query batch without blocking for its response.
+    ///
+    /// This is the AF_XDP completion primitive needed by an evented iterative
+    /// state machine: many authority batches can be submitted, then completions
+    /// can be drained centrally with `try_recv_evented`.
+    ///
+    /// # Arguments
+    ///
+    /// * `servers` - Destination authority IPv4 addresses.
+    /// * `qname` - Already-normalized FQDN.
+    /// * `qtype` - Requested DNS record type.
+    /// * `recursion_desired` - Whether the DNS RD bit should be set.
+    /// * `timeout` - Per-query engine timeout.
+    ///
+    /// # Returns
+    ///
+    /// A submitted query handle containing the completion sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResolveError::Transport` if the AF_XDP engine has stopped.
+    pub fn submit_many_normalized_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<XdpSubmittedQuery, ResolveError> {
+        self.submit_many_prepared_owned_with_timeout(
+            servers,
+            qname.to_owned(),
+            qtype,
+            recursion_desired,
+            timeout,
+            true,
+        )
+    }
+
+    /// Submit one normalized query batch without EDNS0.
+    ///
+    /// # Arguments
+    ///
+    /// * `servers` - Destination authority IPv4 addresses.
+    /// * `qname` - Already-normalized FQDN.
+    /// * `qtype` - Requested DNS record type.
+    /// * `recursion_desired` - Whether the DNS RD bit should be set.
+    /// * `timeout` - Per-query engine timeout.
+    ///
+    /// # Returns
+    ///
+    /// A submitted query handle containing the completion sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResolveError::Transport` if the AF_XDP engine has stopped.
+    pub fn submit_many_normalized_owned_plain_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<XdpSubmittedQuery, ResolveError> {
+        self.submit_many_prepared_owned_with_timeout(
+            servers,
+            qname.to_owned(),
+            qtype,
+            recursion_desired,
+            timeout,
+            false,
+        )
+    }
+
+    /// Try to drain one evented AF_XDP query completion.
+    ///
+    /// # Returns
+    ///
+    /// `Some` when a completion is ready, otherwise `None`.
+    pub fn try_recv_evented(&self) -> Option<XdpCompletedQuery> {
+        match self.event_response_rx.try_recv() {
+            Ok(response) => Some(XdpCompletedQuery {
+                sequence: response.sequence,
+                result: response.result.and_then(parse_engine_outcome),
+            }),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// Drain ready evented AF_XDP query completions into caller-owned storage.
+    ///
+    /// # Arguments
+    ///
+    /// * `output` - Completion buffer reused by the caller.
+    /// * `limit` - Maximum completions to drain in this call.
+    ///
+    /// # Returns
+    ///
+    /// Number of completions appended to `output`.
+    pub fn drain_evented(&self, output: &mut Vec<XdpCompletedQuery>, limit: usize) -> usize {
+        let start_len = output.len();
+        for _ in 0..limit {
+            let Some(completion) = self.try_recv_evented() else {
+                break;
+            };
+            output.push(completion);
+        }
+        output.len() - start_len
+    }
+
+    fn query_many_prepared_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: String,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+        edns_enabled: bool,
+    ) -> Result<ResolveOutcome, ResolveError> {
+        XDP_RESPONSE_CHANNEL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let channel = slot.get_or_insert_with(new_blocking_response_channel);
+            let sequence = channel.next_sequence;
+            channel.next_sequence = channel.next_sequence.wrapping_add(1).max(1);
+            let request = XdpEngineRequest {
+                servers,
+                qname,
+                qtype,
+                recursion_desired,
+                timeout,
+                edns_enabled,
+                response_sequence: sequence,
+                response_tx: channel.sender.clone(),
+            };
+            let send_started = self.timings_enabled.then(Instant::now);
+            self.sender.send(request).map_err(|_| {
+                ResolveError::Transport("AF_XDP DNS engine is stopped".to_owned())
+            })?;
+            if let Some(send_started) = send_started {
+                record_atomic_duration(
+                    &self.stats.client_send_wait_nanos,
+                    &self.stats.client_send_wait_max_nanos,
+                    send_started.elapsed(),
+                );
+            }
+
+            if self.timings_enabled {
+                self.stats.client_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            let wait = timeout + Duration::from_secs(1);
+            let started = Instant::now();
+            if self.client_spin > Duration::ZERO {
+                let spin_started = Instant::now();
+                let spin_deadline = spin_started + self.client_spin;
+                let mut spin_polls = 0u64;
+                loop {
+                    spin_polls = spin_polls.saturating_add(1);
+                    match channel.receiver.try_recv() {
+                        Ok(response) if response.sequence == sequence => {
+                            self.record_client_spin(spin_started, spin_polls, true);
+                            self.record_client_wait(started, false);
+                            return response.result.and_then(parse_engine_outcome);
+                        }
+                        Ok(_) => {
+                            self.stats.client_stale_responses.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TryRecvError::Empty) => {
+                            if Instant::now() >= spin_deadline {
+                                self.record_client_spin(spin_started, spin_polls, false);
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            self.record_client_spin(spin_started, spin_polls, false);
+                            self.record_client_wait(started, true);
+                            return Err(ResolveError::Timeout);
+                        }
+                    }
+                }
+            }
+            loop {
+                let Some(remaining) = wait.checked_sub(started.elapsed()) else {
+                    self.record_client_wait(started, true);
+                    return Err(ResolveError::Timeout);
+                };
+                match channel.receiver.recv_timeout(remaining) {
+                    Ok(response) if response.sequence == sequence => {
+                        self.record_client_wait(started, false);
+                        return response.result.and_then(parse_engine_outcome);
+                    }
+                    Ok(_) => {
+                        self.stats.client_stale_responses.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(_) => {
+                        self.record_client_wait(started, true);
+                        return Err(ResolveError::Timeout);
+                    }
+                }
+            }
+        })
+    }
+
+    fn submit_many_prepared_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: String,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+        edns_enabled: bool,
+    ) -> Result<XdpSubmittedQuery, ResolveError> {
+        let submitted_at = Instant::now();
+        let sequence = next_event_sequence(&self.next_event_sequence);
+        let request = XdpEngineRequest {
+            servers,
+            qname,
+            qtype,
+            recursion_desired,
+            timeout,
+            edns_enabled,
+            response_sequence: sequence,
+            response_tx: self.event_response_tx.clone(),
+        };
+        self.sender
+            .send(request)
+            .map_err(|_| ResolveError::Transport("AF_XDP DNS engine is stopped".to_owned()))?;
+        Ok(XdpSubmittedQuery {
+            sequence,
+            submitted_at,
+            timeout,
+        })
+    }
+
+    fn record_client_wait(&self, started: Instant, timed_out: bool) {
+        if !self.timings_enabled {
+            return;
+        }
+        if timed_out {
+            self.stats.client_wait_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        record_atomic_duration(
+            &self.stats.client_wait_nanos,
+            &self.stats.client_wait_max_nanos,
+            started.elapsed(),
+        );
+    }
+
+    fn record_client_spin(&self, started: Instant, polls: u64, hit: bool) {
+        self.stats
+            .client_spin_polls
+            .fetch_add(polls, Ordering::Relaxed);
+        if hit {
+            self.stats.client_spin_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        record_atomic_duration(
+            &self.stats.client_spin_nanos,
+            &self.stats.client_spin_max_nanos,
+            started.elapsed(),
+        );
+    }
+}
+
+fn next_event_sequence(sequence: &AtomicU64) -> u64 {
+    let value = sequence.fetch_add(1, Ordering::Relaxed);
+    if value == 0 {
+        sequence.store(2, Ordering::Relaxed);
+        1
+    } else {
+        value
+    }
+}
+
+struct XdpEngineResponse {
+    sequence: u64,
+    result: Result<EngineOutcome, ResolveError>,
+}
+
+enum EngineOutcome {
+    Parsed(ResolveOutcome),
+    Raw(RawEngineOutcome),
+}
+
+struct RawEngineOutcome {
+    payload: Vec<u8>,
+    network: NetworkCounters,
+    responder: Option<Ipv4Addr>,
+    rtt: Option<Duration>,
+}
+
+fn parse_engine_outcome(outcome: EngineOutcome) -> Result<ResolveOutcome, ResolveError> {
+    match outcome {
+        EngineOutcome::Parsed(outcome) => Ok(outcome),
+        EngineOutcome::Raw(raw) => {
+            let message = parse_message(&raw.payload)?;
+            Ok(ResolveOutcome {
+                message,
+                network: raw.network,
+                responder: raw.responder,
+                rtt: raw.rtt,
+            })
+        }
+    }
+}
+
+struct XdpEngineRequest {
+    servers: ServerBatch,
+    qname: String,
+    qtype: RecordType,
+    recursion_desired: bool,
+    edns_enabled: bool,
+    timeout: Duration,
+    response_sequence: u64,
+    response_tx: Sender<XdpEngineResponse>,
+}
+
+struct PendingXdpQuery {
+    response_tx: Sender<XdpEngineResponse>,
+    response_sequence: u64,
+    timeout: Duration,
+    deadline: Instant,
+    sent_at: Instant,
+    network: NetworkCounters,
+    qname: String,
+    qtype: RecordType,
+    recursion_desired: bool,
+    edns_enabled: bool,
+    servers: ServerBatch,
+    negative_server_mask: u64,
+    last_negative: Option<DeferredNegativeResponse>,
+    next_server_index: usize,
+    next_hedge_at: Option<Instant>,
+}
+
+struct DeferredNegativeResponse {
+    message: DeferredNegativeMessage,
+    responder: Ipv4Addr,
+    rtt: Duration,
+}
+
+enum DeferredNegativeMessage {
+    Parsed(Message),
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EngineDeadline {
+    key: EngineQueryKey,
+    deadline: Instant,
+}
+
+type EngineQueryKey = u32;
+type EnginePendingMap = HashMap<EngineQueryKey, PendingXdpQuery, BuildIdentityHasher>;
+
+#[derive(Debug, Clone, Default)]
+struct BuildIdentityHasher;
+
+#[derive(Debug, Clone, Default)]
+struct IdentityHasher {
+    value: u64,
+}
+
+impl BuildHasher for BuildIdentityHasher {
+    type Hasher = IdentityHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher::default()
+    }
+}
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.value
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut value = 0u64;
+        for (index, byte) in bytes.iter().take(8).enumerate() {
+            value |= u64::from(*byte) << (index * 8);
+        }
+        self.value = value;
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.value = u64::from(value);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.value = value;
+    }
+}
+
+fn run_xdp_engine(
+    mut runtime: XdpRuntime,
+    template: PacketTemplate,
+    receiver: Receiver<XdpEngineRequest>,
+    timeout: Duration,
+    hedge_delay: Duration,
+    hedge_initial_servers: usize,
+    stats: Arc<XdpEngineStats>,
+    timings_enabled: bool,
+) {
+    let mut pending = EnginePendingMap::with_capacity_and_hasher(
+        MAX_PENDING_DNS_IDS,
+        BuildIdentityHasher,
+    );
+    let mut expirations = VecDeque::<EngineDeadline>::new();
+    let mut hedges = VecDeque::<EngineDeadline>::new();
+    let mut completed_keys = Vec::with_capacity(DEFAULT_XDP_ENGINE_REQUEST_BATCH);
+    let mut payload = [0u8; 512];
+    let mut frame = [0u8; FRAME_SIZE];
+    let mut next_dns_id = 1u16;
+    let mut next_source_port = PUGDNS_MIN_DNS_SOURCE_PORT;
+    let mut next_ip_id = 1u16;
+    let mut disconnected = false;
+    let mut engine_requests = 0u64;
+    let mut engine_completions = 0u64;
+    let mut engine_expirations = 0u64;
+    let mut engine_tx_drops = 0u64;
+    let mut engine_pending_high_water = 0usize;
+    let mut engine_request_backlog_high_water = 0usize;
+    let mut engine_loops = 0u64;
+    let mut engine_polls = 0u64;
+    let mut runtime_counters = EngineRuntimeCounters::default();
+    let request_batch = xdp_engine_request_batch();
+    let ring_poll_timeout = xdp_ring_poll_timeout();
+    let defer_negative_responses = defer_negative_responses_enabled();
+    let client_response_parse = client_response_parse_enabled();
+
+    loop {
+        engine_loops = engine_loops.saturating_add(1);
+        engine_request_backlog_high_water = engine_request_backlog_high_water.max(receiver.len());
+        for _ in 0..request_batch {
+            match receiver.try_recv() {
+                Ok(request) => {
+                    engine_requests = engine_requests.saturating_add(1);
+                    let submit_started = if timings_enabled {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    let tx_drops = submit_xdp_engine_request(
+                        &mut runtime.socket,
+                        &mut runtime.rx,
+                        &template,
+                        &mut payload,
+                        &mut frame,
+                        &mut pending,
+                        &mut expirations,
+                        &mut hedges,
+                        &mut next_dns_id,
+                        &mut next_source_port,
+                        &mut next_ip_id,
+                        request,
+                        timeout,
+                        hedge_delay,
+                        hedge_initial_servers,
+                    );
+                    if let Some(started) = submit_started {
+                        record_atomic_timed_call(
+                            &stats.engine_submit_nanos,
+                            &stats.engine_submit_max_nanos,
+                            &stats.engine_submit_calls,
+                            started.elapsed(),
+                        );
+                    }
+                    engine_tx_drops = engine_tx_drops.saturating_add(tx_drops);
+                    if tx_drops > 0 {
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        engine_pending_high_water = engine_pending_high_water.max(pending.len());
+        let _ = runtime.socket.flush();
+        let drain_started = if timings_enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        engine_completions = engine_completions.saturating_add(drain_engine_responses(
+            &mut runtime.rx,
+            &mut pending,
+            &mut completed_keys,
+            &stats,
+            &mut runtime_counters,
+            defer_negative_responses,
+            client_response_parse,
+            timings_enabled,
+        ));
+        if let Some(started) = drain_started {
+            record_atomic_timed_call(
+                &stats.engine_drain_nanos,
+                &stats.engine_drain_max_nanos,
+                &stats.engine_drain_calls,
+                started.elapsed(),
+            );
+        }
+        let expire_started = if timings_enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        engine_expirations = engine_expirations.saturating_add(expire_engine_queries(
+            &mut runtime.rx,
+            &mut pending,
+            &mut expirations,
+            &mut runtime_counters,
+        ));
+        if let Some(started) = expire_started {
+            record_atomic_timed_call(
+                &stats.engine_expire_nanos,
+                &stats.engine_expire_max_nanos,
+                &stats.engine_expire_calls,
+                started.elapsed(),
+            );
+        }
+        if hedge_delay > Duration::ZERO {
+            engine_tx_drops = engine_tx_drops.saturating_add(send_due_hedges(
+                &mut runtime.socket,
+                &mut runtime.rx,
+                &template,
+                &mut payload,
+                &mut frame,
+                &mut pending,
+                &mut expirations,
+                &mut hedges,
+                &mut next_ip_id,
+                hedge_delay,
+            ));
+            let _ = runtime.socket.flush();
+        }
+        engine_pending_high_water = engine_pending_high_water.max(pending.len());
+
+        if disconnected && pending.is_empty() {
+            break;
+        }
+        if pending.is_empty() {
+            match receiver.recv_timeout(Duration::from_micros(250)) {
+                Ok(request) => {
+                    engine_requests = engine_requests.saturating_add(1);
+                    let submit_started = if timings_enabled {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    let tx_drops = submit_xdp_engine_request(
+                        &mut runtime.socket,
+                        &mut runtime.rx,
+                        &template,
+                        &mut payload,
+                        &mut frame,
+                        &mut pending,
+                        &mut expirations,
+                        &mut hedges,
+                        &mut next_dns_id,
+                        &mut next_source_port,
+                        &mut next_ip_id,
+                        request,
+                        timeout,
+                        hedge_delay,
+                        hedge_initial_servers,
+                    );
+                    if let Some(started) = submit_started {
+                        record_atomic_timed_call(
+                            &stats.engine_submit_nanos,
+                            &stats.engine_submit_max_nanos,
+                            &stats.engine_submit_calls,
+                            started.elapsed(),
+                        );
+                    }
+                    engine_tx_drops = engine_tx_drops.saturating_add(tx_drops);
+                    engine_pending_high_water = engine_pending_high_water.max(pending.len());
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => disconnected = true,
+            }
+        } else {
+            engine_polls = engine_polls.saturating_add(1);
+            if xdp_ring_poll_enabled(ring_poll_timeout) {
+                runtime.rx.poll(ring_poll_timeout);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    stats
+        .ring_drops
+        .store(runtime.rx.ring_drops(), Ordering::Relaxed);
+    stats
+        .filtered_responses
+        .store(runtime.rx.filtered_responses(), Ordering::Relaxed);
+    runtime_counters.publish(&stats);
+    stats
+        .engine_requests
+        .store(engine_requests, Ordering::Relaxed);
+    stats
+        .engine_completions
+        .store(engine_completions, Ordering::Relaxed);
+    stats
+        .engine_expirations
+        .store(engine_expirations, Ordering::Relaxed);
+    stats
+        .engine_tx_drops
+        .store(engine_tx_drops, Ordering::Relaxed);
+    stats.engine_pending_high_water.store(
+        engine_pending_high_water as u64,
+        Ordering::Relaxed,
+    );
+    stats.engine_request_backlog_high_water.store(
+        engine_request_backlog_high_water as u64,
+        Ordering::Relaxed,
+    );
+    stats
+        .engine_request_batch
+        .store(request_batch as u64, Ordering::Relaxed);
+    stats.engine_loops.store(engine_loops, Ordering::Relaxed);
+    stats.engine_polls.store(engine_polls, Ordering::Relaxed);
+}
+
+fn xdp_engine_request_batch() -> usize {
+    std::env::var("PUGDNS_XDP_ENGINE_REQUEST_BATCH")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .map(|value| value.min(4096))
+        .unwrap_or(DEFAULT_XDP_ENGINE_REQUEST_BATCH)
+}
+
+fn xdp_ring_poll_timeout() -> Duration {
+    parse_xdp_ring_poll_timeout(std::env::var("PUGDNS_XDP_RING_POLL_US").ok().as_deref())
+        .unwrap_or(DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT)
+}
+
+fn parse_xdp_ring_poll_timeout(value: Option<&str>) -> Option<Duration> {
+    value?
+        .parse::<u64>()
+        .ok()
+        .map(|micros| Duration::from_micros(micros.min(1_000)))
+}
+
+fn xdp_ring_poll_enabled(timeout: Duration) -> bool {
+    timeout > Duration::ZERO
+}
+
+fn defer_negative_responses_enabled() -> bool {
+    match std::env::var("PUGDNS_DEFER_NEGATIVE_RESPONSES") {
+        Ok(value) => !matches!(value.as_str(), "0" | "false" | "FALSE" | "no" | "off"),
+        Err(_) => true,
+    }
+}
+
+fn client_response_parse_enabled() -> bool {
+    parse_client_response_parse_enabled(std::env::var("PUGDNS_XDP_CLIENT_PARSE").ok().as_deref())
+}
+
+fn parse_client_response_parse_enabled(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "false" | "FALSE" | "no" | "off"))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn submit_xdp_engine_request(
+    socket: &mut netring::XdpSocket,
+    rx: &mut DnsRingProgram,
+    template: &PacketTemplate,
+    payload: &mut [u8],
+    frame: &mut [u8],
+    pending: &mut EnginePendingMap,
+    expirations: &mut VecDeque<EngineDeadline>,
+    hedges: &mut VecDeque<EngineDeadline>,
+    next_dns_id: &mut u16,
+    next_source_port: &mut u16,
+    next_ip_id: &mut u16,
+    request: XdpEngineRequest,
+    _timeout: Duration,
+    hedge_delay: Duration,
+    hedge_initial_servers: usize,
+) -> u64 {
+    if request.servers.is_empty() {
+        let _ = request.response_tx.send(XdpEngineResponse {
+            sequence: request.response_sequence,
+            result: Err(ResolveError::NoAuthorities(request.qname)),
+        });
+        return 0;
+    }
+    let key = next_available_engine_key(pending, next_dns_id, next_source_port);
+    let dns_id = engine_key_dns_id(key);
+    let source_port = engine_key_source_port(key);
+    if let Err(source) = rx.activate_query(source_port, dns_id) {
+        let _ = request.response_tx.send(XdpEngineResponse {
+            sequence: request.response_sequence,
+            result: Err(ResolveError::Transport(source.to_string())),
+        });
+        return 0;
+    }
+    let mut network = NetworkCounters::default();
+    let qtype = qtype_to_code(request.qtype);
+    let server_count = request.servers.len();
+    let initial_servers = if hedge_delay > Duration::ZERO {
+        hedge_initial_servers.min(server_count).max(1)
+    } else {
+        server_count
+    };
+    for server in request.servers.iter().take(initial_servers) {
+        match send_xdp_engine_query(
+            socket,
+            template,
+            payload,
+            frame,
+            &request.qname,
+            *server,
+            dns_id,
+            source_port,
+            next_ip_id,
+            qtype,
+            request.recursion_desired,
+            request.edns_enabled,
+        ) {
+            Ok(Some(frame_len)) => {
+                network.tx_packets += 1;
+                network.tx_bytes += frame_len as u64;
+            }
+            Ok(None) => {
+                network.tx_drops += 1;
+            }
+            Err(source) => {
+                rx.deactivate_query(source_port, dns_id);
+                let _ = request.response_tx.send(XdpEngineResponse {
+                    sequence: request.response_sequence,
+                    result: Err(ResolveError::Transport(source.to_string())),
+                });
+                return network.tx_drops;
+            }
+        }
+    }
+    if network.tx_packets == 0 {
+        rx.deactivate_query(source_port, dns_id);
+        let _ = request.response_tx.send(XdpEngineResponse {
+            sequence: request.response_sequence,
+            result: Err(ResolveError::Transport("AF_XDP TX ring is full".to_owned())),
+        });
+        return network.tx_drops;
+    }
+    let sent_at = Instant::now();
+    let deadline = sent_at + request.timeout;
+    let next_hedge_at = if hedge_delay > Duration::ZERO && initial_servers < server_count {
+        Some(sent_at + hedge_delay)
+    } else {
+        None
+    };
+    pending.insert(
+        key,
+        PendingXdpQuery {
+            response_tx: request.response_tx,
+            response_sequence: request.response_sequence,
+            timeout: request.timeout,
+            deadline,
+            sent_at,
+            network,
+            qname: request.qname,
+            qtype: request.qtype,
+            recursion_desired: request.recursion_desired,
+            edns_enabled: request.edns_enabled,
+            servers: request.servers,
+            negative_server_mask: 0,
+            last_negative: None,
+            next_server_index: initial_servers,
+            next_hedge_at,
+        },
+    );
+    expirations.push_back(EngineDeadline { key, deadline });
+    if let Some(deadline) = next_hedge_at {
+        hedges.push_back(EngineDeadline { key, deadline });
+    }
+    network.tx_drops
+}
+
+#[expect(clippy::too_many_arguments)]
+fn send_due_hedges(
+    socket: &mut netring::XdpSocket,
+    rx: &mut DnsRingProgram,
+    template: &PacketTemplate,
+    payload: &mut [u8],
+    frame: &mut [u8],
+    pending: &mut EnginePendingMap,
+    expirations: &mut VecDeque<EngineDeadline>,
+    hedges: &mut VecDeque<EngineDeadline>,
+    next_ip_id: &mut u16,
+    hedge_delay: Duration,
+) -> u64 {
+    let now = Instant::now();
+    let mut failures = Vec::new();
+    let mut tx_drops = 0u64;
+    while let Some(hedge) = hedges.front().copied() {
+        if hedge.deadline > now {
+            break;
+        }
+        hedges.pop_front();
+        let Some(query) = pending.get_mut(&hedge.key) else {
+            continue;
+        };
+        if query.next_hedge_at != Some(hedge.deadline) {
+            continue;
+        }
+        if query.next_server_index >= query.servers.len() {
+            query.next_hedge_at = None;
+            continue;
+        }
+
+        let server = query.servers[query.next_server_index];
+        let qtype = qtype_to_code(query.qtype);
+        match send_xdp_engine_query(
+            socket,
+            template,
+            payload,
+            frame,
+            &query.qname,
+            server,
+            engine_key_dns_id(hedge.key),
+            engine_key_source_port(hedge.key),
+            next_ip_id,
+            qtype,
+            query.recursion_desired,
+            query.edns_enabled,
+        ) {
+            Ok(Some(frame_len)) => {
+                query.network.tx_packets += 1;
+                query.network.tx_bytes += frame_len as u64;
+                query.deadline = now + query.timeout;
+                expirations.push_back(EngineDeadline {
+                    key: hedge.key,
+                    deadline: query.deadline,
+                });
+            }
+            Ok(None) => {
+                query.network.tx_drops += 1;
+                tx_drops += 1;
+            }
+            Err(source) => failures.push((hedge.key, source.to_string())),
+        }
+
+        query.next_server_index += 1;
+        query.next_hedge_at = if query.next_server_index < query.servers.len() {
+            Some(now + hedge_delay)
+        } else {
+            None
+        };
+        if let Some(deadline) = query.next_hedge_at {
+            hedges.push_back(EngineDeadline {
+                key: hedge.key,
+                deadline,
+            });
+        }
+    }
+
+    for (key, message) in failures {
+        if let Some(query) = pending.remove(&key) {
+            rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
+            let _ = query.response_tx.send(XdpEngineResponse {
+                sequence: query.response_sequence,
+                result: Err(ResolveError::Transport(message)),
+            });
+        }
+    }
+    tx_drops
+}
+
+#[expect(clippy::too_many_arguments)]
+fn send_xdp_engine_query(
+    socket: &mut netring::XdpSocket,
+    template: &PacketTemplate,
+    payload: &mut [u8],
+    frame: &mut [u8],
+    qname: &str,
+    server: Ipv4Addr,
+    dns_id: u16,
+    source_port: u16,
+    next_ip_id: &mut u16,
+    qtype: u16,
+    recursion_desired: bool,
+    edns_enabled: bool,
+) -> Result<Option<usize>, XdpScanError> {
+    let frame_len = write_xdp_query_frame(
+        template,
+        payload,
+        frame,
+        qname,
+        server,
+        dns_id,
+        source_port,
+        *next_ip_id,
+        qtype,
+        recursion_desired,
+        edns_enabled,
+    )?;
+    *next_ip_id = (*next_ip_id).wrapping_add(1);
+    match send_xdp_engine_frame(socket, &frame[..frame_len]) {
+        Ok(true) => Ok(Some(frame_len)),
+        Ok(false) => Ok(None),
+        Err(source) => Err(XdpScanError::Xdp(source.to_string())),
+    }
+}
+
+fn send_xdp_engine_frame(
+    socket: &mut netring::XdpSocket,
+    frame: &[u8],
+) -> Result<bool, netring::Error> {
+    if socket.send(frame)? {
+        return Ok(true);
+    }
+    socket.flush()?;
+    socket.send(frame)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireQuestionMatch {
+    Match,
+    Mismatch,
+    Undecidable,
+}
+
+fn wire_question_match(payload: &[u8], qname: &str, qtype: RecordType) -> WireQuestionMatch {
+    if payload.len() < 12 {
+        return WireQuestionMatch::Undecidable;
+    }
+    let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
+    if qdcount == 0 {
+        return WireQuestionMatch::Match;
+    }
+
+    let mut packet_offset = 12usize;
+    let mut name_offset = 0usize;
+    let name = qname.as_bytes();
+    loop {
+        let Some(&label_len) = payload.get(packet_offset) else {
+            return WireQuestionMatch::Undecidable;
+        };
+        if label_len & 0xc0 != 0 {
+            return WireQuestionMatch::Undecidable;
+        }
+        packet_offset += 1;
+        if label_len == 0 {
+            if !wire_name_consumed(name, name_offset) {
+                return WireQuestionMatch::Mismatch;
+            }
+            break;
+        }
+
+        let label_len = label_len as usize;
+        let Some(label_end) = next_label_end(name, name_offset) else {
+            return WireQuestionMatch::Mismatch;
+        };
+        if label_end - name_offset != label_len {
+            return WireQuestionMatch::Mismatch;
+        }
+        let packet_end = packet_offset + label_len;
+        let Some(packet_label) = payload.get(packet_offset..packet_end) else {
+            return WireQuestionMatch::Undecidable;
+        };
+        if !packet_label.eq_ignore_ascii_case(&name[name_offset..label_end]) {
+            return WireQuestionMatch::Mismatch;
+        }
+        packet_offset = packet_end;
+        name_offset = label_end.saturating_add(1);
+    }
+
+    let Some(question_tail) = payload.get(packet_offset..packet_offset + 4) else {
+        return WireQuestionMatch::Undecidable;
+    };
+    let response_qtype = u16::from_be_bytes([question_tail[0], question_tail[1]]);
+    if response_qtype == qtype_to_code(qtype) {
+        WireQuestionMatch::Match
+    } else {
+        WireQuestionMatch::Mismatch
+    }
+}
+
+fn wire_name_consumed(name: &[u8], offset: usize) -> bool {
+    offset >= name.len() || (offset + 1 == name.len() && name[offset] == b'.')
+}
+
+fn next_label_end(name: &[u8], offset: usize) -> Option<usize> {
+    if offset >= name.len() {
+        return None;
+    }
+    name[offset..]
+        .iter()
+        .position(|byte| *byte == b'.')
+        .map(|index| offset + index)
+        .or(Some(name.len()))
+}
+
+fn wire_response_is_deferred_negative(payload: &[u8]) -> bool {
+    payload
+        .get(3)
+        .is_some_and(|flags| matches!(flags & 0x0f, 2 | 5))
+}
+
+fn drain_engine_responses(
+    rx: &mut DnsRingProgram,
+    pending: &mut EnginePendingMap,
+    completed_keys: &mut Vec<EngineQueryKey>,
+    stats: &XdpEngineStats,
+    runtime_counters: &mut EngineRuntimeCounters,
+    defer_negative_responses: bool,
+    client_response_parse: bool,
+    timings_enabled: bool,
+) -> u64 {
+    let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
+    completed_keys.clear();
+    let mut completed = 0u64;
+    rx.drain_events(|event| {
+        let Some(event) = event else {
+            runtime_counters.malformed_records += 1;
+            return;
+        };
+        runtime_counters.ring_records += 1;
+        let payload = event.payload;
+        if payload.len() < 2 {
+            runtime_counters.malformed_records += 1;
+            return;
+        }
+        let dns_id = u16::from_be_bytes([payload[0], payload[1]]);
+        let key = active_query_key(event.dest_port, dns_id);
+        let Some(query) = pending.get(&key) else {
+            runtime_counters.stale_responses += 1;
+            return;
+        };
+        let Some(server_index) = query
+            .servers
+            .iter()
+            .position(|server| *server == event.source_ip)
+        else {
+            runtime_counters.source_mismatches += 1;
+            return;
+        };
+
+        if client_response_parse {
+            let question_match = wire_question_match(payload, &query.qname, query.qtype);
+            match question_match {
+                WireQuestionMatch::Match => {}
+                WireQuestionMatch::Mismatch => {
+                    runtime_counters.question_mismatches += 1;
+                    return;
+                }
+                WireQuestionMatch::Undecidable => {}
+            }
+
+            if question_match == WireQuestionMatch::Match {
+                if defer_negative_responses && wire_response_is_deferred_negative(payload) {
+                    let mut complete_negative = false;
+                    if let Some(query) = pending.get_mut(&key) {
+                        query.network.rx_packets += 1;
+                        query.network.rx_bytes += payload.len() as u64;
+                        if mark_negative_server(query, server_index) {
+                            runtime_counters.deferred_negative_responses += 1;
+                            query.last_negative = Some(DeferredNegativeResponse {
+                                message: DeferredNegativeMessage::Raw(payload.to_vec()),
+                                responder: event.source_ip,
+                                rtt: query.sent_at.elapsed(),
+                            });
+                        }
+                        complete_negative = query_negative_complete(query);
+                    }
+                    if complete_negative
+                        && let Some(pending_query) = pending.remove(&key)
+                        && let Some(outcome) = negative_response_outcome(pending_query)
+                    {
+                        if deactivate_completed {
+                            completed_keys.push(key);
+                        }
+                        runtime_counters.returned_negative_responses += 1;
+                        completed += 1;
+                        let _ = outcome.response_tx.send(XdpEngineResponse {
+                            sequence: outcome.response_sequence,
+                            result: Ok(outcome.outcome),
+                        });
+                    }
+                    return;
+                }
+
+                let Some(mut pending_query) = pending.remove(&key) else {
+                    return;
+                };
+                if deactivate_completed {
+                    completed_keys.push(key);
+                }
+                pending_query.network.rx_packets += 1;
+                pending_query.network.rx_bytes += payload.len() as u64;
+                completed += 1;
+                let _ = pending_query.response_tx.send(XdpEngineResponse {
+                    sequence: pending_query.response_sequence,
+                    result: Ok(EngineOutcome::Raw(RawEngineOutcome {
+                        payload: payload.to_vec(),
+                        network: pending_query.network,
+                        responder: Some(event.source_ip),
+                        rtt: Some(pending_query.sent_at.elapsed()),
+                    })),
+                });
+                return;
+            }
+        }
+
+        let parse_started = if timings_enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let parsed_message = parse_message(payload);
+        if let Some(started) = parse_started {
+            record_atomic_timed_call(
+                &stats.engine_parse_nanos,
+                &stats.engine_parse_max_nanos,
+                &stats.engine_parse_calls,
+                started.elapsed(),
+            );
+        }
+        let message = match parsed_message {
+            Ok(message) => message,
+            Err(source) => {
+                let Some(mut pending_query) = pending.remove(&key) else {
+                    return;
+                };
+                if deactivate_completed {
+                    completed_keys.push(key);
+                }
+                pending_query.network.rx_packets += 1;
+                pending_query.network.rx_bytes += payload.len() as u64;
+                completed += 1;
+                let _ = pending_query.response_tx.send(XdpEngineResponse {
+                    sequence: pending_query.response_sequence,
+                    result: Err(ResolveError::from(source)),
+                });
+                return;
+            }
+        };
+
+        if !message_matches_query(&message, &query.qname, query.qtype) {
+            runtime_counters.question_mismatches += 1;
+            return;
+        }
+
+        if defer_negative_responses && should_defer_negative_response(&message) {
+            let mut complete_negative = false;
+            if let Some(query) = pending.get_mut(&key) {
+                query.network.rx_packets += 1;
+                query.network.rx_bytes += payload.len() as u64;
+                if mark_negative_server(query, server_index) {
+                    runtime_counters.deferred_negative_responses += 1;
+                    query.last_negative = Some(DeferredNegativeResponse {
+                        message: DeferredNegativeMessage::Parsed(message),
+                        responder: event.source_ip,
+                        rtt: query.sent_at.elapsed(),
+                    });
+                }
+                complete_negative = query_negative_complete(query);
+            }
+            if complete_negative
+                && let Some(pending_query) = pending.remove(&key)
+                && let Some(outcome) = negative_response_outcome(pending_query)
+            {
+                if deactivate_completed {
+                    completed_keys.push(key);
+                }
+                runtime_counters.returned_negative_responses += 1;
+                completed += 1;
+                let _ = outcome.response_tx.send(XdpEngineResponse {
+                    sequence: outcome.response_sequence,
+                    result: Ok(outcome.outcome),
+                });
+            }
+            return;
+        }
+
+        let Some(mut pending_query) = pending.remove(&key) else {
+            return;
+        };
+        if deactivate_completed {
+            completed_keys.push(key);
+        }
+        pending_query.network.rx_packets += 1;
+        pending_query.network.rx_bytes += payload.len() as u64;
+        completed += 1;
+        let _ = pending_query.response_tx.send(XdpEngineResponse {
+            sequence: pending_query.response_sequence,
+            result: Ok(EngineOutcome::Parsed(ResolveOutcome {
+                message,
+                network: pending_query.network,
+                responder: Some(event.source_ip),
+                rtt: Some(pending_query.sent_at.elapsed()),
+            })),
+        });
+    });
+    if deactivate_completed {
+        for key in completed_keys.drain(..) {
+            rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
+        }
+    }
+    completed
+}
+
+fn message_matches_query(
+    message: &hickory_proto::op::Message,
+    qname: &str,
+    qtype: RecordType,
+) -> bool {
+    message.queries.first().is_none_or(|query| {
+        hickory_name_matches(query.name(), qname) && query.query_type() == qtype
+    })
+}
+
+fn should_defer_negative_response(message: &Message) -> bool {
+    matches!(
+        message.metadata.response_code,
+        ResponseCode::ServFail | ResponseCode::Refused
+    )
+}
+
+fn mark_negative_server(query: &mut PendingXdpQuery, server_index: usize) -> bool {
+    let Some(bit) = 1u64.checked_shl(server_index as u32) else {
+        return true;
+    };
+    if query.negative_server_mask & bit != 0 {
+        return false;
+    }
+    query.negative_server_mask |= bit;
+    true
+}
+
+fn query_negative_complete(query: &PendingXdpQuery) -> bool {
+    if query.next_server_index == 0 || query.next_server_index > u64::BITS as usize {
+        return false;
+    }
+    if query.next_server_index < query.servers.len() {
+        return false;
+    }
+    query.negative_server_mask.count_ones() as usize >= query.next_server_index
+}
+
+struct CompletedNegativeResponse {
+    response_tx: Sender<XdpEngineResponse>,
+    response_sequence: u64,
+    outcome: EngineOutcome,
+}
+
+fn negative_response_outcome(query: PendingXdpQuery) -> Option<CompletedNegativeResponse> {
+    let negative = query.last_negative?;
+    let outcome = match negative.message {
+        DeferredNegativeMessage::Parsed(message) => EngineOutcome::Parsed(ResolveOutcome {
+            message,
+            network: query.network,
+            responder: Some(negative.responder),
+            rtt: Some(negative.rtt),
+        }),
+        DeferredNegativeMessage::Raw(payload) => EngineOutcome::Raw(RawEngineOutcome {
+            payload,
+            network: query.network,
+            responder: Some(negative.responder),
+            rtt: Some(negative.rtt),
+        }),
+    };
+    Some(CompletedNegativeResponse {
+        response_tx: query.response_tx,
+        response_sequence: query.response_sequence,
+        outcome,
+    })
+}
+
+fn expire_engine_queries(
+    rx: &mut DnsRingProgram,
+    pending: &mut EnginePendingMap,
+    expirations: &mut VecDeque<EngineDeadline>,
+    runtime_counters: &mut EngineRuntimeCounters,
+) -> u64 {
+    let now = Instant::now();
+    let mut expired = 0u64;
+    while let Some(expiration) = expirations.front().copied() {
+        if expiration.deadline > now {
+            break;
+        }
+        expirations.pop_front();
+        let should_expire = pending
+            .get(&expiration.key)
+            .is_some_and(|query| query.deadline == expiration.deadline);
+        if should_expire
+            && let Some(query) = pending.remove(&expiration.key)
+        {
+            rx.deactivate_query(
+                engine_key_source_port(expiration.key),
+                engine_key_dns_id(expiration.key),
+            );
+            expired += 1;
+            if query.last_negative.is_some() {
+                let Some(outcome) = negative_response_outcome(query) else {
+                    continue;
+                };
+                runtime_counters.returned_negative_responses += 1;
+                let _ = outcome.response_tx.send(XdpEngineResponse {
+                    sequence: outcome.response_sequence,
+                    result: Ok(outcome.outcome),
+                });
+            } else {
+                let _ = query.response_tx.send(XdpEngineResponse {
+                    sequence: query.response_sequence,
+                    result: Err(ResolveError::Timeout),
+                });
+            }
+        }
+    }
+    expired
+}
+
+fn next_available_engine_key(
+    pending: &EnginePendingMap,
+    next_dns_id: &mut u16,
+    next_source_port: &mut u16,
+) -> EngineQueryKey {
+    loop {
+        let dns_id = *next_dns_id;
+        *next_dns_id = next_dns_id.wrapping_add(1);
+        if *next_dns_id == 0 {
+            *next_dns_id = 1;
+        }
+
+        let source_port = *next_source_port;
+        *next_source_port = next_dns_source_port(source_port);
+
+        let key = active_query_key(source_port, dns_id);
+        if dns_id != 0 && !pending.contains_key(&key) {
+            return key;
+        }
+    }
+}
+
+fn engine_key_source_port(key: EngineQueryKey) -> u16 {
+    (key >> 16) as u16
+}
+
+fn engine_key_dns_id(key: EngineQueryKey) -> u16 {
+    key as u16
+}
+
+fn qtype_to_code(qtype: RecordType) -> u16 {
+    qtype.into()
+}
+
+#[derive(Debug, Clone)]
+struct NetworkIdentity {
+    src_ip: Ipv4Addr,
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+}
+
+impl NetworkIdentity {
+    fn discover(config: &Config, target_ip: Ipv4Addr) -> Result<Self, XdpScanError> {
+        if config.nic.is_empty() {
+            return Err(XdpScanError::Network(
+                "AF_XDP requires -interface".to_owned(),
+            ));
+        }
+        let src_ip = if config.src_ip.is_empty() {
+            discover_interface_ipv4(&config.nic)?
+        } else {
+            config
+                .src_ip
+                .parse::<Ipv4Addr>()
+                .map_err(|_| XdpScanError::Network(format!("invalid source IPv4 {}", config.src_ip)))?
+        };
+        let src_mac = if config.src_mac.is_empty() {
+            read_interface_mac(&config.nic)?
+        } else {
+            parse_mac(&config.src_mac)?
+        };
+        let dst_mac = if config.dst_mac.is_empty() {
+            resolve_destination_mac(target_ip)?
+        } else {
+            parse_mac(&config.dst_mac)?
+        };
+        Ok(Self {
+            src_ip,
+            src_mac,
+            dst_mac,
+        })
+    }
+}
+
+fn discover_interface_ipv4(interface: &str) -> Result<Ipv4Addr, XdpScanError> {
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", interface])
+        .output()
+        .map_err(|source| XdpScanError::Network(format!("running ip command: {source}")))?;
+    if !output.status.success() {
+        return Err(XdpScanError::Network(format!(
+            "could not discover IPv4 address for {interface}"
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for field in stdout.split_whitespace() {
+        if let Some((addr, _prefix)) = field.split_once('/')
+            && let Ok(ip) = addr.parse::<Ipv4Addr>()
+        {
+            return Ok(ip);
+        }
+    }
+    Err(XdpScanError::Network(format!(
+        "interface {interface} has no IPv4 address"
+    )))
+}
+
+fn read_interface_mac(interface: &str) -> Result<[u8; 6], XdpScanError> {
+    let path = Path::new("/sys/class/net").join(interface).join("address");
+    let text = fs::read_to_string(&path)
+        .map_err(|source| XdpScanError::Network(format!("reading {}: {source}", path.display())))?;
+    parse_mac(text.trim())
+}
+
+fn parse_mac(value: &str) -> Result<[u8; 6], XdpScanError> {
+    let parts = value.split(':').collect::<Vec<&str>>();
+    if parts.len() != 6 {
+        return Err(XdpScanError::Network(format!("invalid MAC address {value}")));
+    }
+    let mut out = [0u8; 6];
+    for (index, part) in parts.iter().enumerate() {
+        out[index] = u8::from_str_radix(part, 16)
+            .map_err(|_| XdpScanError::Network(format!("invalid MAC address {value}")))?;
+    }
+    Ok(out)
+}
+
+fn resolve_destination_mac(target_ip: Ipv4Addr) -> Result<[u8; 6], XdpScanError> {
+    if let Some(mac) = lookup_arp(target_ip)? {
+        return Ok(mac);
+    }
+    if let Some(gateway) = default_gateway()? {
+        if let Some(mac) = lookup_arp(gateway)? {
+            return Ok(mac);
+        }
+        return Err(XdpScanError::Network(format!(
+            "gateway {gateway} is not present in /proc/net/arp; ping it or pass -dstmac"
+        )));
+    }
+    Err(XdpScanError::Network(format!(
+        "could not resolve destination MAC for {target_ip}; pass -dstmac"
+    )))
+}
+
+fn lookup_arp(ip: Ipv4Addr) -> Result<Option<[u8; 6]>, XdpScanError> {
+    let text = fs::read_to_string("/proc/net/arp")
+        .map_err(|source| XdpScanError::Network(format!("reading /proc/net/arp: {source}")))?;
+    for line in text.lines().skip(1) {
+        let fields = line.split_whitespace().collect::<Vec<&str>>();
+        if fields.len() >= 4 && fields[0] == ip.to_string() {
+            return parse_mac(fields[3]).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn default_gateway() -> Result<Option<Ipv4Addr>, XdpScanError> {
+    let text = fs::read_to_string("/proc/net/route")
+        .map_err(|source| XdpScanError::Network(format!("reading /proc/net/route: {source}")))?;
+    for line in text.lines().skip(1) {
+        let fields = line.split_whitespace().collect::<Vec<&str>>();
+        if fields.len() < 3 || fields[1] != "00000000" {
+            continue;
+        }
+        let raw = u32::from_str_radix(fields[2], 16)
+            .map_err(|_| XdpScanError::Network("invalid gateway in /proc/net/route".to_owned()))?;
+        let bytes = raw.to_le_bytes();
+        return Ok(Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{MessageType, OpCode, Query};
+    use hickory_proto::rr::Name;
+
+    fn evented_test_client() -> (XdpDnsClient, Receiver<XdpEngineRequest>) {
+        let (sender, receiver) = bounded(8);
+        let (event_response_tx, event_response_rx) = unbounded();
+        (
+            XdpDnsClient {
+                sender,
+                timeout: Duration::from_millis(250),
+                stats: Arc::new(XdpEngineStats::default()),
+                timings_enabled: false,
+                client_spin: Duration::ZERO,
+                event_response_tx,
+                event_response_rx,
+                next_event_sequence: Arc::new(AtomicU64::new(1)),
+            },
+            receiver,
+        )
+    }
+
+    fn test_servers() -> ServerBatch {
+        let mut servers = ServerBatch::new();
+        servers.push(Ipv4Addr::new(192, 0, 2, 53));
+        servers
+    }
+
+    #[test]
+    fn blocking_response_channel_is_bounded() {
+        let channel = new_blocking_response_channel();
+        for sequence in 0..BLOCKING_RESPONSE_CHANNEL_CAPACITY {
+            channel
+                .sender
+                .try_send(XdpEngineResponse {
+                    sequence: sequence as u64,
+                    result: Err(ResolveError::Timeout),
+                })
+                .expect("channel should accept entries within capacity");
+        }
+
+        assert!(channel
+            .sender
+            .try_send(XdpEngineResponse {
+                sequence: BLOCKING_RESPONSE_CHANNEL_CAPACITY as u64,
+                result: Err(ResolveError::Timeout),
+            })
+                .is_err());
+    }
+
+    #[test]
+    fn engine_runtime_counters_publish_response_stats() {
+        let mut runtime = EngineRuntimeCounters::default();
+        runtime.ring_records = 11;
+        runtime.malformed_records = 2;
+        runtime.stale_responses = 3;
+        runtime.source_mismatches = 5;
+        runtime.question_mismatches = 7;
+        runtime.deferred_negative_responses = 13;
+        runtime.returned_negative_responses = 17;
+        let stats = XdpEngineStats::default();
+
+        runtime.publish(&stats);
+        let snapshot = stats.snapshot();
+
+        assert_eq!(snapshot.ring_records, 11);
+        assert_eq!(snapshot.malformed_records, 2);
+        assert_eq!(snapshot.stale_responses, 3);
+        assert_eq!(snapshot.source_mismatches, 5);
+        assert_eq!(snapshot.question_mismatches, 7);
+        assert_eq!(snapshot.deferred_negative_responses, 13);
+        assert_eq!(snapshot.returned_negative_responses, 17);
+    }
+
+    #[test]
+    fn iterative_filter_defaults_to_no_active_query_map() {
+        let config = Config {
+            resolve_mode: "iterative".to_owned(),
+            ..Config::default()
+        };
+
+        assert_eq!(active_filter_mode(&config), ActiveFilterMode::None);
+    }
+
+    #[test]
+    fn xdp_ring_poll_timeout_accepts_zero_for_nonblocking_poll() {
+        assert_eq!(DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT, Duration::ZERO);
+        assert_eq!(
+            parse_xdp_ring_poll_timeout(Some("0")),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_xdp_ring_poll_timeout(Some("250")),
+            Some(Duration::from_micros(250))
+        );
+        assert_eq!(parse_xdp_ring_poll_timeout(Some("bad")), None);
+        assert!(!xdp_ring_poll_enabled(Duration::ZERO));
+        assert!(xdp_ring_poll_enabled(Duration::from_micros(1)));
+    }
+
+    #[test]
+    fn captured_dns_replies_are_not_passed_to_kernel_stack() {
+        let source = include_str!("bpf/selective_dns_xdp.c");
+
+        assert!(source.contains("bpf_ringbuf_submit(meta, 0);\n    return XDP_DROP;"));
+    }
+
+    #[test]
+    fn client_response_parse_defaults_on_with_boolean_escape_hatch() {
+        assert!(parse_client_response_parse_enabled(None));
+        assert!(parse_client_response_parse_enabled(Some("1")));
+        assert!(parse_client_response_parse_enabled(Some("true")));
+        assert!(parse_client_response_parse_enabled(Some("yes")));
+
+        assert!(!parse_client_response_parse_enabled(Some("0")));
+        assert!(!parse_client_response_parse_enabled(Some("false")));
+        assert!(!parse_client_response_parse_enabled(Some("off")));
+    }
+
+    #[test]
+    fn raw_engine_outcome_parses_payload_and_preserves_metadata() {
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(
+            Name::from_ascii("example.com.").expect("test name should parse"),
+            RecordType::A,
+        ));
+        let payload = message.to_vec().expect("test message should encode");
+        let mut network = NetworkCounters::default();
+        network.tx_packets = 3;
+
+        let outcome = parse_engine_outcome(EngineOutcome::Raw(RawEngineOutcome {
+            payload,
+            network,
+            responder: Some(Ipv4Addr::new(192, 0, 2, 53)),
+            rtt: Some(Duration::from_millis(2)),
+        }))
+        .expect("raw response should parse");
+
+        assert_eq!(outcome.network.tx_packets, 3);
+        assert_eq!(outcome.responder, Some(Ipv4Addr::new(192, 0, 2, 53)));
+        assert_eq!(outcome.rtt, Some(Duration::from_millis(2)));
+        assert!(message_matches_query(&outcome.message, "example.com.", RecordType::A));
+    }
+
+    #[test]
+    fn wire_question_match_rejects_stale_reused_dns_id_payload() {
+        let mut payload = [0u8; 128];
+        let len = write_query_payload(
+            &mut payload,
+            "old.example.",
+            QueryOptions::new(7, DNS_QTYPE_A, false, 1232),
+        )
+        .expect("query payload should encode");
+
+        assert_eq!(
+            wire_question_match(&payload[..len], "old.example.", RecordType::A),
+            WireQuestionMatch::Match
+        );
+        assert_eq!(
+            wire_question_match(&payload[..len], "new.example.", RecordType::A),
+            WireQuestionMatch::Mismatch
+        );
+    }
+
+    #[test]
+    fn evented_submit_queues_edns_request_and_drains_completion() {
+        let (client, engine_rx) = evented_test_client();
+        let servers = test_servers();
+        let timeout = Duration::from_millis(123);
+        let submitted = client
+            .submit_many_normalized_owned_with_timeout(
+                servers.clone(),
+                "example.com.",
+                RecordType::A,
+                false,
+                timeout,
+            )
+            .expect("evented submit should queue");
+
+        assert_eq!(submitted.sequence(), 1);
+        assert_eq!(submitted.timeout(), timeout);
+        assert!(submitted.submitted_at().elapsed() < Duration::from_secs(1));
+
+        let request = engine_rx.try_recv().expect("engine request should be queued");
+        assert_eq!(request.servers.as_slice(), servers.as_slice());
+        assert_eq!(request.qname, "example.com.");
+        assert_eq!(request.qtype, RecordType::A);
+        assert!(!request.recursion_desired);
+        assert!(request.edns_enabled);
+        assert_eq!(request.response_sequence, submitted.sequence());
+
+        request
+            .response_tx
+            .send(XdpEngineResponse {
+                sequence: submitted.sequence(),
+                result: Ok(EngineOutcome::Parsed(ResolveOutcome {
+                    message: Message::new(7, MessageType::Response, OpCode::Query),
+                    network: NetworkCounters::default(),
+                    responder: Some(Ipv4Addr::new(192, 0, 2, 53)),
+                    rtt: Some(Duration::from_millis(1)),
+                })),
+            })
+            .expect("evented completion should send");
+
+        let completion = client
+            .try_recv_evented()
+            .expect("evented completion should be ready");
+        assert_eq!(completion.sequence, submitted.sequence());
+        assert!(completion.result.is_ok());
+        assert!(client.try_recv_evented().is_none());
+    }
+
+    #[test]
+    fn evented_plain_submit_and_batch_drain_preserve_sequences() {
+        let (client, engine_rx) = evented_test_client();
+        let first = client
+            .submit_many_normalized_owned_plain_with_timeout(
+                test_servers(),
+                "example.net.",
+                RecordType::A,
+                false,
+                Duration::from_millis(50),
+            )
+            .expect("first evented submit should queue");
+        let second = client
+            .submit_many_normalized_owned_plain_with_timeout(
+                test_servers(),
+                "example.org.",
+                RecordType::A,
+                false,
+                Duration::from_millis(50),
+            )
+            .expect("second evented submit should queue");
+        assert_eq!(first.sequence(), 1);
+        assert_eq!(second.sequence(), 2);
+
+        let first_request = engine_rx.try_recv().expect("first request should be queued");
+        let second_request = engine_rx.try_recv().expect("second request should be queued");
+        assert!(!first_request.edns_enabled);
+        assert!(!second_request.edns_enabled);
+
+        first_request
+            .response_tx
+            .send(XdpEngineResponse {
+                sequence: first.sequence(),
+                result: Err(ResolveError::Timeout),
+            })
+            .expect("first completion should send");
+        second_request
+            .response_tx
+            .send(XdpEngineResponse {
+                sequence: second.sequence(),
+                result: Err(ResolveError::Timeout),
+            })
+            .expect("second completion should send");
+
+        let mut completions = Vec::with_capacity(2);
+        assert_eq!(client.drain_evented(&mut completions, 16), 2);
+        assert_eq!(completions[0].sequence, first.sequence());
+        assert!(matches!(completions[0].result, Err(ResolveError::Timeout)));
+        assert_eq!(completions[1].sequence, second.sequence());
+        assert!(matches!(completions[1].result, Err(ResolveError::Timeout)));
+        assert_eq!(client.drain_evented(&mut completions, 16), 0);
+    }
+
+    #[test]
+    fn evented_dns_trait_maps_xdp_submit_and_completion_sequences() {
+        let (client, engine_rx) = evented_test_client();
+        let timeout = Duration::from_millis(75);
+        let handle = EventedDnsQueryClient::submit_many_normalized_owned_with_timeout(
+            &client,
+            test_servers(),
+            "example.edu.",
+            RecordType::A,
+            false,
+            timeout,
+        )
+        .expect("trait submit should queue");
+
+        assert_eq!(handle.sequence(), 1);
+        let request = engine_rx.try_recv().expect("engine request should be queued");
+        assert_eq!(request.response_sequence, handle.sequence());
+        assert!(request.edns_enabled);
+
+        request
+            .response_tx
+            .send(XdpEngineResponse {
+                sequence: handle.sequence(),
+                result: Err(ResolveError::Timeout),
+            })
+            .expect("completion should send");
+
+        let completion = EventedDnsQueryClient::try_recv_evented(&client)
+            .expect("trait completion should be ready");
+        assert_eq!(completion.sequence, handle.sequence());
+        assert!(matches!(completion.result, Err(ResolveError::Timeout)));
+    }
+}

@@ -12,6 +12,14 @@ import (
 
 // findDefaultInterface discovers the default network interface for internet-bound traffic.
 func findDefaultInterface() (string, error) {
+	routes, err := netlink.RouteGet(net.ParseIP("1.1.1.1"))
+	if err == nil && len(routes) > 0 && routes[0].LinkIndex > 0 {
+		link, err := netlink.LinkByIndex(routes[0].LinkIndex)
+		if err == nil {
+			return link.Attrs().Name, nil
+		}
+	}
+
 	gatewayIP, err := gateway.DiscoverGateway()
 	if err != nil {
 		return "", fmt.Errorf("could not discover gateway: %w", err)
@@ -128,12 +136,22 @@ func ResolveMACAddresses(config *Config, link netlink.Link) (srcMAC, dstMAC net.
 
 	// Auto-resolve destination MAC via ARP if not provided
 	if config.DstMAC == "" {
-		// Try to resolve the first nameserver
-		resolvedMAC, err := ResolveMAC(config.Nameservers[0], link)
+		targetIP := ""
+		if config.ResolveMode != "iterative" && len(config.Nameservers) > 0 {
+			targetIP = config.Nameservers[0]
+		} else if len(rootHintsIPv4) > 0 {
+			targetIP = rootHintsIPv4[0].IP
+		}
+		if targetIP == "" {
+			return nil, nil, fmt.Errorf("no destination target available for MAC resolution")
+		}
+		// Try to resolve a representative upstream target; routed destinations use
+		// the gateway MAC, so one public target is enough for the packet template.
+		resolvedMAC, err := ResolveMAC(targetIP, link)
 		if err != nil {
-			fmt.Printf("Warning: %v\n", err)
-			fmt.Println("Try pinging the destination or gateway first, or add a static ARP entry")
-			fmt.Println("Falling back to broadcast MAC address")
+			appLogger.Warn("%v", err)
+			appLogger.Warn("Try pinging the destination or gateway first, or add a static ARP entry")
+			appLogger.Warn("Falling back to broadcast MAC address")
 			broadcast, _ := hex.DecodeString("ffffffffffff")
 			dstMAC = net.HardwareAddr(broadcast)
 		} else {

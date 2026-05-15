@@ -107,7 +107,7 @@ func (eg *ErrorGrouper) GetSummary() string {
 		// Add helpful suggestions based on error type
 		suggestion := getErrorSuggestion(cat.Name)
 		if suggestion != "" {
-			builder.WriteString(fmt.Sprintf("  → %s\n", suggestion))
+			builder.WriteString(fmt.Sprintf("  -> %s\n", suggestion))
 		}
 	}
 
@@ -193,7 +193,7 @@ func (e *ContextualError) Error() string {
 	}
 
 	if e.Hint != "" {
-		msg.WriteString("\n  → ")
+		msg.WriteString("\n  -> ")
 		msg.WriteString(e.Hint)
 	}
 
