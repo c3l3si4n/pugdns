@@ -211,7 +211,7 @@ pub fn run_recursive_xdp_scan(
                 config,
                 &mut resolver_index,
                 None,
-                Instant::now(),
+                None,
                 false,
             );
             let server = nameservers[selected_resolver];
@@ -914,7 +914,7 @@ fn retry_due_queries(
             config,
             resolver_cursor,
             Some(query.server_index),
-            now,
+            Some(now),
             true,
         );
         let server = nameservers[next_server_index];
@@ -1500,7 +1500,7 @@ fn select_recursive_resolver(
     config: &Config,
     cursor: &mut usize,
     avoid: Option<usize>,
-    now: Instant,
+    now: Option<Instant>,
     retry: bool,
 ) -> usize {
     if pool.len() == 0 {
@@ -1516,6 +1516,7 @@ fn select_recursive_resolver(
         }
         return next_recursive_candidate(cursor, pool.len());
     }
+    let now = now.unwrap_or_else(Instant::now);
     let mut best_index = None;
     let mut best_score = f64::NEG_INFINITY;
     let samples = pool.len().min(recursive_resolver_selection_power(config));
