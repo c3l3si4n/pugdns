@@ -155,6 +155,7 @@ pub fn run_recursive_xdp_scan(
     let retry_limit = recursive_retry_limit(config, inflight_limit);
     let mut pending =
         RecursivePendingMap::with_capacity_and_hasher(inflight_limit, BuildIdentityHasher);
+    let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
     let same_apex_encoder = build_same_apex_encoder(&queue);
     let recursive_rd = recursive_rd_enabled();
     let recursive_edns = recursive_edns_enabled();
@@ -252,8 +253,6 @@ pub fn run_recursive_xdp_scan(
                         due: sent_at + resolver_pool.retry_timeout(config, selected_resolver),
                         sent_at,
                         timeout_recorded: false,
-                        previous_server_index: NO_PREVIOUS_SERVER_INDEX,
-                        previous_sent_at: sent_at,
                     },
                 );
             } else {
@@ -275,6 +274,7 @@ pub fn run_recursive_xdp_scan(
         let drained_responses = drain_xdp_responses(
             &mut runtime.rx,
             &mut pending,
+            &mut retry_history,
             writer_sender.as_ref(),
             &mut discard_saved,
             &mut counters,
@@ -295,6 +295,7 @@ pub fn run_recursive_xdp_scan(
             &mut payload,
             &mut frame,
             &mut pending,
+            &mut retry_history,
             &mut network,
             &mut counters,
             &mut next_ip_id,
@@ -678,6 +679,7 @@ fn write_xdp_query_frame(
 fn drain_xdp_responses(
     rx: &mut DnsRingProgram,
     pending: &mut RecursivePendingMap,
+    retry_history: &mut RecursiveRetryHistory,
     writer: Option<&crate::output::ResultWriterSender>,
     discard_saved: &mut u64,
     counters: &mut RunCounters,
@@ -725,6 +727,7 @@ fn drain_xdp_responses(
                     record_recursive_success(
                         &query,
                         key,
+                        retry_history,
                         event.source_ip,
                         resolver_lookup,
                         nameservers,
@@ -763,6 +766,7 @@ fn drain_xdp_responses(
                 record_recursive_success(
                     &query,
                     key,
+                    retry_history,
                     event.source_ip,
                     resolver_lookup,
                     nameservers,
@@ -804,6 +808,7 @@ fn drain_xdp_responses(
 fn record_recursive_success(
     query: &PendingQuery,
     key: EngineQueryKey,
+    retry_history: &mut RecursiveRetryHistory,
     source_ip: Ipv4Addr,
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
     nameservers: &[Ipv4Addr],
@@ -813,15 +818,24 @@ fn record_recursive_success(
     deactivate_completed: bool,
     completed_keys: &mut Vec<EngineQueryKey>,
 ) {
-    let resolver_index =
-        recursive_response_resolver_index(query, source_ip, nameservers, resolver_lookup);
-    let sent_at = if query.previous_server_index != NO_PREVIOUS_SERVER_INDEX
-        && query.previous_server_index == resolver_index
-    {
-        query.previous_sent_at
+    let previous_attempt = if query.attempts == 0 {
+        debug_assert!(!retry_history.contains_key(&key));
+        None
     } else {
-        query.sent_at
+        let previous_attempt = retry_history.remove(&key);
+        debug_assert!(previous_attempt.is_some());
+        previous_attempt
     };
+    let resolver_index = recursive_response_resolver_index(
+        query,
+        previous_attempt.as_ref(),
+        source_ip,
+        nameservers,
+        resolver_lookup,
+    );
+    let sent_at = previous_attempt
+        .filter(|previous| previous.server_index == resolver_index)
+        .map_or(query.sent_at, |previous| previous.sent_at);
     resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
     if resolver_index != query.server_index {
         resolver_pool.record_abandoned(query.server_index);
@@ -835,6 +849,7 @@ fn record_recursive_success(
 
 fn recursive_response_resolver_index(
     query: &PendingQuery,
+    previous_attempt: Option<&PreviousAttempt>,
     source_ip: Ipv4Addr,
     nameservers: &[Ipv4Addr],
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
@@ -845,12 +860,12 @@ fn recursive_response_resolver_index(
     {
         return query.server_index;
     }
-    if query.previous_server_index != NO_PREVIOUS_SERVER_INDEX
+    if let Some(previous) = previous_attempt
         && nameservers
-            .get(query.previous_server_index)
+            .get(previous.server_index)
             .is_some_and(|server| *server == source_ip)
     {
-        return query.previous_server_index;
+        return previous.server_index;
     }
     resolver_lookup
         .get(&source_ip)
@@ -868,6 +883,7 @@ fn retry_due_queries(
     payload: &mut [u8],
     frame: &mut [u8],
     pending: &mut RecursivePendingMap,
+    retry_history: &mut RecursiveRetryHistory,
     network: &mut NetworkCounters,
     counters: &mut RunCounters,
     next_ip_id: &mut u16,
@@ -895,6 +911,7 @@ fn retry_due_queries(
                 resolver_pool.record_timeout(query.server_index, now, config.adaptive_ewma_alpha);
             }
             let removed = pending.remove(&key);
+            retry_history.remove(&key);
             if let Some(query) = removed {
                 rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
                 counters.failed += 1;
@@ -938,8 +955,13 @@ fn retry_due_queries(
         )?;
         if let Some(frame_len) = sent {
             let sent_at = Instant::now();
-            query.previous_server_index = query.server_index;
-            query.previous_sent_at = query.sent_at;
+            retry_history.insert(
+                key,
+                PreviousAttempt {
+                    server_index: query.server_index,
+                    sent_at: query.sent_at,
+                },
+            );
             query.attempts = next_attempt;
             query.server_index = next_server_index;
             query.due = sent_at + resolver_pool.retry_timeout(config, next_server_index);
@@ -1375,7 +1397,6 @@ fn ranges_overlap(left_min: u16, left_max: u16, right_min: u16, right_max: u16) 
     left_min <= right_max && right_min <= left_max
 }
 
-const NO_PREVIOUS_SERVER_INDEX: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 struct PendingQuery {
@@ -1385,9 +1406,15 @@ struct PendingQuery {
     due: Instant,
     sent_at: Instant,
     timeout_recorded: bool,
-    previous_server_index: usize,
-    previous_sent_at: Instant,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct PreviousAttempt {
+    server_index: usize,
+    sent_at: Instant,
+}
+
+type RecursiveRetryHistory = HashMap<EngineQueryKey, PreviousAttempt, BuildIdentityHasher>;
 
 type RecursivePendingMap = HashMap<EngineQueryKey, PendingQuery, BuildIdentityHasher>;
 
@@ -4093,4 +4120,138 @@ mod tests {
         assert_eq!(completion.sequence, handle.sequence());
         assert!(matches!(completion.result, Err(ResolveError::Timeout)));
     }
+    fn recursive_test_query(server_index: usize, attempts: usize) -> PendingQuery {
+        let now = Instant::now();
+        PendingQuery {
+            domain: "example.com.".to_owned(),
+            server_index,
+            attempts,
+            due: now,
+            sent_at: now,
+            timeout_recorded: false,
+        }
+    }
+
+    #[test]
+    fn recursive_retry_history_prefers_current_attempt_source() {
+        let shared_source = Ipv4Addr::new(192, 0, 2, 53);
+        let nameservers = [shared_source, shared_source];
+        let resolver_lookup = HashMap::from([(shared_source, 0)]);
+        let query = recursive_test_query(1, 1);
+        let previous = PreviousAttempt {
+            server_index: 0,
+            sent_at: Instant::now(),
+        };
+
+        let resolver_index = recursive_response_resolver_index(
+            &query,
+            Some(&previous),
+            shared_source,
+            &nameservers,
+            &resolver_lookup,
+        );
+
+        assert_eq!(resolver_index, 1);
+    }
+
+    #[test]
+    fn recursive_retry_history_attributes_immediate_previous_attempt() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let key = 7;
+        let query = recursive_test_query(1, 1);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        retry_history.insert(
+            key,
+            PreviousAttempt {
+                server_index: 0,
+                sent_at: Instant::now(),
+            },
+        );
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(query.server_index);
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[0],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        assert!(!retry_history.contains_key(&key));
+        assert_eq!(resolver_pool.state(0).map(|state| state.answers), Some(1));
+        assert_eq!(resolver_pool.state(1).map(|state| state.answers), Some(0));
+        assert_eq!(resolver_pool.state(1).map(|state| state.in_flight), Some(0));
+    }
+
+    #[test]
+    fn recursive_retry_history_unknown_source_falls_back_to_current_attempt() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let query = recursive_test_query(1, 1);
+        let previous = PreviousAttempt {
+            server_index: 0,
+            sent_at: Instant::now(),
+        };
+
+        let resolver_index = recursive_response_resolver_index(
+            &query,
+            Some(&previous),
+            Ipv4Addr::new(203, 0, 113, 53),
+            &nameservers,
+            &resolver_lookup,
+        );
+
+        assert_eq!(resolver_index, query.server_index);
+    }
+
+    #[test]
+    fn recursive_retry_history_fresh_success_attributes_current_attempt() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let key = 11;
+        let query = recursive_test_query(1, 0);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(query.server_index);
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[1],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        assert_eq!(resolver_pool.state(0).map(|state| state.answers), Some(0));
+        assert_eq!(resolver_pool.state(1).map(|state| state.answers), Some(1));
+        assert_eq!(resolver_pool.state(1).map(|state| state.in_flight), Some(0));
+    }
+
 }
