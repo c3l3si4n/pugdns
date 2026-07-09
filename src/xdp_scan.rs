@@ -252,8 +252,8 @@ pub fn run_recursive_xdp_scan(
                         due: sent_at + resolver_pool.retry_timeout(config, selected_resolver),
                         sent_at,
                         timeout_recorded: false,
-                        previous_server_index: None,
-                        previous_sent_at: None,
+                        previous_server_index: NO_PREVIOUS_SERVER_INDEX,
+                        previous_sent_at: sent_at,
                     },
                 );
             } else {
@@ -815,8 +815,10 @@ fn record_recursive_success(
 ) {
     let resolver_index =
         recursive_response_resolver_index(query, source_ip, nameservers, resolver_lookup);
-    let sent_at = if Some(resolver_index) == query.previous_server_index {
-        query.previous_sent_at.unwrap_or(query.sent_at)
+    let sent_at = if query.previous_server_index != NO_PREVIOUS_SERVER_INDEX
+        && query.previous_server_index == resolver_index
+    {
+        query.previous_sent_at
     } else {
         query.sent_at
     };
@@ -843,12 +845,12 @@ fn recursive_response_resolver_index(
     {
         return query.server_index;
     }
-    if let Some(previous_index) = query.previous_server_index
+    if query.previous_server_index != NO_PREVIOUS_SERVER_INDEX
         && nameservers
-            .get(previous_index)
+            .get(query.previous_server_index)
             .is_some_and(|server| *server == source_ip)
     {
-        return previous_index;
+        return query.previous_server_index;
     }
     resolver_lookup
         .get(&source_ip)
@@ -936,8 +938,8 @@ fn retry_due_queries(
         )?;
         if let Some(frame_len) = sent {
             let sent_at = Instant::now();
-            query.previous_server_index = Some(query.server_index);
-            query.previous_sent_at = Some(query.sent_at);
+            query.previous_server_index = query.server_index;
+            query.previous_sent_at = query.sent_at;
             query.attempts = next_attempt;
             query.server_index = next_server_index;
             query.due = sent_at + resolver_pool.retry_timeout(config, next_server_index);
@@ -1373,6 +1375,8 @@ fn ranges_overlap(left_min: u16, left_max: u16, right_min: u16, right_max: u16) 
     left_min <= right_max && right_min <= left_max
 }
 
+const NO_PREVIOUS_SERVER_INDEX: usize = usize::MAX;
+
 #[derive(Debug, Clone)]
 struct PendingQuery {
     domain: String,
@@ -1381,8 +1385,8 @@ struct PendingQuery {
     due: Instant,
     sent_at: Instant,
     timeout_recorded: bool,
-    previous_server_index: Option<usize>,
-    previous_sent_at: Option<Instant>,
+    previous_server_index: usize,
+    previous_sent_at: Instant,
 }
 
 type RecursivePendingMap = HashMap<EngineQueryKey, PendingQuery, BuildIdentityHasher>;
