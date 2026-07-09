@@ -279,6 +279,7 @@ pub fn run_recursive_xdp_scan(
             &mut counters,
             &mut network,
             &resolver_lookup,
+            &nameservers,
             &mut resolver_pool,
             config.adaptive_ewma_alpha,
             config.output_mode == "names",
@@ -680,6 +681,7 @@ fn drain_xdp_responses(
     counters: &mut RunCounters,
     network: &mut NetworkCounters,
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
+    nameservers: &[Ipv4Addr],
     resolver_pool: &mut RecursiveResolverPool,
     ewma_alpha: f64,
     names_output: bool,
@@ -723,6 +725,7 @@ fn drain_xdp_responses(
                         key,
                         event.source_ip,
                         resolver_lookup,
+                        nameservers,
                         resolver_pool,
                         counters,
                         ewma_alpha,
@@ -760,6 +763,7 @@ fn drain_xdp_responses(
                     key,
                     event.source_ip,
                     resolver_lookup,
+                    nameservers,
                     resolver_pool,
                     counters,
                     ewma_alpha,
@@ -800,16 +804,15 @@ fn record_recursive_success(
     key: EngineQueryKey,
     source_ip: Ipv4Addr,
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
+    nameservers: &[Ipv4Addr],
     resolver_pool: &mut RecursiveResolverPool,
     counters: &mut RunCounters,
     ewma_alpha: f64,
     deactivate_completed: bool,
     completed_keys: &mut Vec<EngineQueryKey>,
 ) {
-    let resolver_index = resolver_lookup
-        .get(&source_ip)
-        .copied()
-        .unwrap_or(query.server_index);
+    let resolver_index =
+        recursive_response_resolver_index(query, source_ip, nameservers, resolver_lookup);
     let sent_at = if Some(resolver_index) == query.previous_server_index {
         query.previous_sent_at.unwrap_or(query.sent_at)
     } else {
@@ -824,6 +827,31 @@ fn record_recursive_success(
     }
     counters.successful += 1;
     counters.processed += 1;
+}
+
+fn recursive_response_resolver_index(
+    query: &PendingQuery,
+    source_ip: Ipv4Addr,
+    nameservers: &[Ipv4Addr],
+    resolver_lookup: &HashMap<Ipv4Addr, usize>,
+) -> usize {
+    if nameservers
+        .get(query.server_index)
+        .is_some_and(|server| *server == source_ip)
+    {
+        return query.server_index;
+    }
+    if let Some(previous_index) = query.previous_server_index
+        && nameservers
+            .get(previous_index)
+            .is_some_and(|server| *server == source_ip)
+    {
+        return previous_index;
+    }
+    resolver_lookup
+        .get(&source_ip)
+        .copied()
+        .unwrap_or(query.server_index)
 }
 
 #[expect(clippy::too_many_arguments)]
