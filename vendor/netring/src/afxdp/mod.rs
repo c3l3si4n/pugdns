@@ -68,7 +68,7 @@ use crate::error::Error;
 use crate::packet::{OwnedPacket, Timestamp};
 
 #[cfg(feature = "af-xdp")]
-const RX_BATCH_SIZE: u32 = 256;
+const RX_BATCH_SIZE: u32 = 64;
 
 // ── XdpMode ──────────────────────────────────────────────────────────────
 
@@ -1080,9 +1080,9 @@ mod tests {
     #[cfg(feature = "af-xdp")]
     #[test]
     fn next_batch_releases_and_refills_full_rx_batch_without_consuming_tx_reserve() {
-        // Model Custom { prefill: 256 }: 256 frames are owned by RX while one
-        // frame remains available for TX.
-        let mut mock = MockXdpSocket::with_ring_sizes(257, 256, 256);
+        // Model one full RX batch while one unrelated frame remains available for TX.
+        let ring_size = RX_BATCH_SIZE;
+        let mut mock = MockXdpSocket::with_ring_sizes(ring_size as usize + 1, ring_size, ring_size);
         let socket = mock.socket();
         let mut descriptors = Vec::with_capacity(RX_BATCH_SIZE as usize);
 
