@@ -67,6 +67,9 @@ use crate::error::Error;
 #[cfg(feature = "af-xdp")]
 use crate::packet::{OwnedPacket, Timestamp};
 
+#[cfg(feature = "af-xdp")]
+const RX_BATCH_SIZE: u32 = 256;
+
 // ── XdpMode ──────────────────────────────────────────────────────────────
 
 /// Operating mode for an AF_XDP socket.
@@ -685,7 +688,7 @@ impl XdpSocket {
     pub fn next_batch(&mut self) -> Option<XdpBatch<'_>> {
         self.recycle_completed();
         self.rx
-            .consumer_peek(64)
+            .consumer_peek(RX_BATCH_SIZE)
             .map(|tok| XdpBatch::new(self, tok))
     }
 
@@ -911,7 +914,7 @@ impl XdpSocket {
             .umem
             .available()
             .min(returned_rx as usize)
-            .min(64) as u32;
+            .min(RX_BATCH_SIZE as usize) as u32;
         if want == 0 {
             return;
         }
@@ -977,12 +980,16 @@ mod tests {
     #[cfg(feature = "af-xdp")]
     impl MockXdpSocket {
         fn new(frame_count: usize) -> Self {
+            Self::with_ring_sizes(frame_count, 2, 8)
+        }
+
+        fn with_ring_sizes(frame_count: usize, fill_size: u32, rx_size: u32) -> Self {
             use std::os::unix::net::UnixStream;
 
             let (fd, peer) = UnixStream::pair().unwrap();
             drop(peer);
-            let (fill, fill_memory) = FillRing::mock(2);
-            let (rx, rx_memory) = RxRing::mock(8);
+            let (fill, fill_memory) = FillRing::mock(fill_size);
+            let (rx, rx_memory) = RxRing::mock(rx_size);
             let (tx, tx_memory) = TxRing::mock(16);
             let (comp, comp_memory) = CompletionRing::mock(8);
             let socket = XdpSocket {
@@ -1068,6 +1075,45 @@ mod tests {
             assert!(socket.send(&[0x53]).unwrap());
         }
         assert!(!socket.send(&[0x53]).unwrap());
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn next_batch_releases_and_refills_full_rx_batch_without_consuming_tx_reserve() {
+        // Model Custom { prefill: 256 }: 256 frames are owned by RX while one
+        // frame remains available for TX.
+        let mut mock = MockXdpSocket::with_ring_sizes(257, 256, 256);
+        let socket = mock.socket();
+        let mut descriptors = Vec::with_capacity(RX_BATCH_SIZE as usize);
+
+        for expected in 0..RX_BATCH_SIZE {
+            let addr = socket.umem.alloc_frame().expect("RX frame should be available");
+            socket.umem.data_mut_checked(addr, 1).unwrap()[0] = expected as u8;
+            descriptors.push(libc::xdp_desc {
+                addr,
+                len: 1,
+                options: 0,
+            });
+        }
+        socket.rx.mock_kernel_produce(&descriptors);
+
+        let batch = socket
+            .next_batch()
+            .expect("full RX batch should be visible in one peek");
+        assert_eq!(batch.len(), RX_BATCH_SIZE as usize);
+        let mut iterated = 0;
+        for (expected, packet) in batch.iter().enumerate() {
+            assert_eq!(packet.data(), &[expected as u8]);
+            iterated += 1;
+        }
+        assert_eq!(iterated, RX_BATCH_SIZE as usize);
+        drop(batch);
+
+        assert_eq!(socket.rx.mock_consumer_index(), RX_BATCH_SIZE);
+        assert_eq!(socket.fill.mock_producer_index(), RX_BATCH_SIZE);
+        assert_eq!(socket.umem.available(), 1);
+        assert!(socket.send(&[0x54]).unwrap());
+        assert!(!socket.send(&[0x54]).unwrap());
     }
 
     #[test]

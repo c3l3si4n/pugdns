@@ -307,6 +307,11 @@ impl<T: Copy> XdpRing<T> {
     pub(super) fn mock_producer_index(&self) -> u32 {
         unsafe { &*self.producer }.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(super) fn mock_consumer_index(&self) -> u32 {
+        unsafe { &*self.consumer }.load(Ordering::Acquire)
+    }
 }
 
 /// Owns the heap allocation underlying a test-only mock ring.
