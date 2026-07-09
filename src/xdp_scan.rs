@@ -144,11 +144,12 @@ pub fn run_recursive_xdp_scan(
     }
     let mut discard_saved = 0u64;
 
-    let mut queue = VecDeque::with_capacity(total_domains.min(1_000_000) as usize);
+    let mut queue = Vec::<String>::with_capacity(total_domains.min(1_000_000) as usize);
     source.for_each(|domain| {
-        queue.push_back(normalize_dns_name_owned(domain));
+        queue.push(normalize_dns_name_owned(domain));
         Ok(())
     })?;
+    let mut queue_head = 0usize;
 
     let inflight_limit = recursive_inflight_limit(config, nameservers.len());
     let retry_limit = recursive_retry_limit(config, inflight_limit);
@@ -192,11 +193,10 @@ pub fn run_recursive_xdp_scan(
     let final_retry_cooldown = recursive_final_retry_cooldown();
     let mut final_retry_domains = Vec::<String>::new();
 
-    while !queue.is_empty() || !pending.is_empty() {
-        while pending.len() < inflight_limit && !queue.is_empty() {
-            let Some(domain) = queue.pop_front() else {
-                break;
-            };
+    while queue_head < queue.len() || !pending.is_empty() {
+        while pending.len() < inflight_limit && queue_head < queue.len() {
+            let mut domain = std::mem::take(&mut queue[queue_head]);
+            queue_head += 1;
             if let Some(seen) = &mut seen
                 && !seen.insert(domain.clone())
             {
@@ -262,7 +262,8 @@ pub fn run_recursive_xdp_scan(
                 if let Some(seen) = &mut seen {
                     seen.remove(&domain);
                 }
-                queue.push_front(domain);
+                queue_head -= 1;
+                queue[queue_head] = domain;
                 break;
             }
         }
@@ -306,13 +307,14 @@ pub fn run_recursive_xdp_scan(
             &mut final_retry_domains,
         )?;
         if pending.is_empty()
-            && queue.is_empty()
+            && queue_head >= queue.len()
             && final_retry_rounds > 0
             && !final_retry_domains.is_empty()
         {
             final_retry_rounds -= 1;
             requeue_recursive_final_retries(
                 &mut queue,
+                &mut queue_head,
                 &mut seen,
                 &mut counters,
                 &mut final_retry_domains,
@@ -561,8 +563,8 @@ fn temp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()))
 }
 
-fn build_same_apex_encoder(queue: &VecDeque<String>) -> Option<SameApexQueryEncoder> {
-    let first = queue.front()?;
+fn build_same_apex_encoder(queue: &[String]) -> Option<SameApexQueryEncoder> {
+    let first = queue.first()?;
     let suffix_start = first.find('.')?.saturating_add(1);
     if suffix_start >= first.len() {
         return None;
@@ -1020,7 +1022,8 @@ fn recursive_final_retry_cooldown() -> Duration {
 }
 
 fn requeue_recursive_final_retries(
-    queue: &mut VecDeque<String>,
+    queue: &mut Vec<String>,
+    queue_head: &mut usize,
     seen: &mut Option<HashSet<String, ahash::RandomState>>,
     counters: &mut RunCounters,
     final_retry_domains: &mut Vec<String>,
@@ -1028,6 +1031,10 @@ fn requeue_recursive_final_retries(
 ) {
     if !cooldown.is_zero() {
         thread::sleep(cooldown);
+    }
+    if *queue_head >= queue.len() {
+        queue.clear();
+        *queue_head = 0;
     }
     let retry_count = final_retry_domains.len() as u64;
     counters.failed = counters.failed.saturating_sub(retry_count);
@@ -1038,7 +1045,7 @@ fn requeue_recursive_final_retries(
         if let Some(seen) = seen.as_mut() {
             seen.remove(&domain);
         }
-        queue.push_back(domain);
+        queue.push(domain);
     }
 }
 
