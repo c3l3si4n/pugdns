@@ -4,6 +4,9 @@
 //! assembly, authority fanout selection, and AF_XDP scan orchestration on the
 //! critical path.
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod authority;
 pub mod authority_budget;
 pub mod config;
