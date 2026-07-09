@@ -187,7 +187,193 @@ pub fn write_query_payload(
 ) -> Result<usize, WireError> {
     let minimum = query_payload_capacity(fqdn);
     ensure_capacity(dst, minimum)?;
+    write_query_header(dst, options);
 
+    let qname_end = write_dns_name(dst, DNS_HEADER_LEN, fqdn)?;
+    finish_query_payload(dst, qname_end, options)
+}
+
+/// Encoder for high-volume `*.same-apex.` query streams.
+///
+/// Recursive scans against one authoritative zone repeatedly encode the same
+/// DNS suffix (for example `celes.in.`). This helper keeps that suffix in wire
+/// form and only writes the leftmost label for matching one-label subdomains.
+#[derive(Debug, Clone)]
+pub struct SameApexQueryEncoder {
+    suffix: String,
+    suffix_wire: Vec<u8>,
+    recursive_a_tail: Vec<u8>,
+}
+
+impl SameApexQueryEncoder {
+    /// Build an encoder for a normalized DNS suffix such as `celes.in.`.
+    pub fn new(suffix: &str) -> Result<Self, WireError> {
+        let mut suffix_wire = vec![0u8; suffix.len() + 2];
+        let suffix_len = write_dns_name(&mut suffix_wire, 0, suffix)?;
+        suffix_wire.truncate(suffix_len);
+        let mut recursive_a_tail = suffix_wire.clone();
+        recursive_a_tail.extend_from_slice(&[
+            0x00, 0x01, // QTYPE A
+            0x00, 0x01, // QCLASS IN
+            0x00, // OPT root name
+            0x00, 0x29, // OPT type
+            0x04, 0xd0, // UDP payload size 1232
+            0x00, 0x00, 0x00, 0x00, // extended rcode/version/flags
+            0x00, 0x00, // rdlen
+        ]);
+        Ok(Self {
+            suffix: suffix.to_owned(),
+            suffix_wire,
+            recursive_a_tail,
+        })
+    }
+
+    /// Return the cached presentation suffix.
+    pub fn suffix(&self) -> &str {
+        &self.suffix
+    }
+
+    /// Write the hot recursive A/IN/EDNS query shape for a direct child.
+    ///
+    /// Returns `Ok(None)` when `fqdn` does not match the cached shape so callers
+    /// can fall back to the general encoder.
+    pub fn try_write_recursive_a_payload(
+        &self,
+        dst: &mut [u8],
+        fqdn: &str,
+        dns_id: u16,
+        recursion_desired: bool,
+        edns_enabled: bool,
+    ) -> Result<Option<usize>, WireError> {
+        let Some(label) = self.direct_child_label(fqdn)? else {
+            return Ok(None);
+        };
+        let payload_len = DNS_HEADER_LEN + 1 + label.len() + self.recursive_a_tail.len();
+        ensure_capacity(dst, payload_len)?;
+        dst[0..2].copy_from_slice(&dns_id.to_be_bytes());
+        let flags = if recursion_desired {
+            DNS_FLAG_RECURSION_DESIRED
+        } else {
+            DNS_FLAG_CHECKING_DISABLED
+        };
+        dst[2..4].copy_from_slice(&flags.to_be_bytes());
+        dst[4..12].copy_from_slice(&[
+            0x00,
+            0x01, // qdcount
+            0x00,
+            0x00, // ancount
+            0x00,
+            0x00, // nscount
+            0x00,
+            u8::from(edns_enabled), // arcount
+        ]);
+        let mut offset = DNS_HEADER_LEN;
+        dst[offset] = label.len() as u8;
+        offset += 1;
+        dst[offset..offset + label.len()].copy_from_slice(label.as_bytes());
+        offset += label.len();
+        let tail_len = self.recursive_a_tail.len() - if edns_enabled { 0 } else { 11 };
+        dst[offset..offset + tail_len].copy_from_slice(&self.recursive_a_tail[..tail_len]);
+        Ok(Some(DNS_HEADER_LEN + 1 + label.len() + tail_len))
+    }
+
+    /// Match the DNS question for the hot recursive A/IN shape.
+    ///
+    /// Returns `None` when `fqdn` is not a direct child of this suffix, or when
+    /// the packet is too malformed for this specialized matcher to decide.
+    pub fn recursive_a_question_matches(&self, payload: &[u8], fqdn: &str) -> Option<bool> {
+        let label = self.direct_child_label(fqdn).ok().flatten()?;
+        if payload.len() < DNS_HEADER_LEN {
+            return None;
+        }
+        let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
+        if qdcount == 0 {
+            return Some(true);
+        }
+        let mut offset = DNS_HEADER_LEN;
+        let label_len = *payload.get(offset)?;
+        if label_len & 0xc0 != 0 {
+            return None;
+        }
+        if usize::from(label_len) != label.len() {
+            return Some(false);
+        }
+        offset += 1;
+        let label_end = offset + label.len();
+        let packet_label = payload.get(offset..label_end)?;
+        if !packet_label.eq_ignore_ascii_case(label.as_bytes()) {
+            return Some(false);
+        }
+        offset = label_end;
+        let tail_len = self.suffix_wire.len() + 4;
+        let packet_tail = payload.get(offset..offset + tail_len)?;
+        Some(wire_eq_ignore_ascii_case(
+            packet_tail,
+            &self.recursive_a_tail[..tail_len],
+        ))
+    }
+
+    /// Write a query using the cached suffix when `fqdn` is a direct child.
+    ///
+    /// Returns `Ok(None)` when `fqdn` does not match the cached shape so callers
+    /// can fall back to the general encoder.
+    pub fn try_write_query_payload(
+        &self,
+        dst: &mut [u8],
+        fqdn: &str,
+        options: QueryOptions,
+    ) -> Result<Option<usize>, WireError> {
+        let Some(label) = self.direct_child_label(fqdn)? else {
+            return Ok(None);
+        };
+        let qname_len = 1 + label.len() + self.suffix_wire.len();
+        let minimum = DNS_HEADER_LEN + qname_len + 4 + if options.edns_enabled { 11 } else { 0 };
+        ensure_capacity(dst, minimum)?;
+        write_query_header(dst, options);
+        let mut offset = DNS_HEADER_LEN;
+        dst[offset] = label.len() as u8;
+        offset += 1;
+        dst[offset..offset + label.len()].copy_from_slice(label.as_bytes());
+        offset += label.len();
+        dst[offset..offset + self.suffix_wire.len()].copy_from_slice(&self.suffix_wire);
+        offset += self.suffix_wire.len();
+        finish_query_payload(dst, offset, options).map(Some)
+    }
+
+    fn direct_child_label<'a>(&self, fqdn: &'a str) -> Result<Option<&'a str>, WireError> {
+        let Some(prefix_with_dot) = fqdn.strip_suffix(&self.suffix) else {
+            return Ok(None);
+        };
+        let Some(label) = prefix_with_dot.strip_suffix('.') else {
+            return Ok(None);
+        };
+        if label.is_empty() || label.as_bytes().contains(&b'.') {
+            return Ok(None);
+        }
+        if label.len() > 63 {
+            return Err(WireError::LabelTooLong {
+                name: fqdn.to_owned(),
+            });
+        }
+        let qname_len = 1 + label.len() + self.suffix_wire.len();
+        if qname_len > 255 {
+            return Err(WireError::NameTooLong {
+                name: fqdn.to_owned(),
+            });
+        }
+        Ok(Some(label))
+    }
+}
+
+fn wire_eq_ignore_ascii_case(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+fn write_query_header(dst: &mut [u8], options: QueryOptions) {
     dst[0..2].copy_from_slice(&options.dns_id.to_be_bytes());
     let flags = if options.recursion_desired {
         DNS_FLAG_RECURSION_DESIRED
@@ -200,8 +386,13 @@ pub fn write_query_payload(
     dst[8..10].fill(0);
     let additional_count = if options.edns_enabled { 1u16 } else { 0u16 };
     dst[10..12].copy_from_slice(&additional_count.to_be_bytes());
+}
 
-    let qname_end = write_dns_name(dst, DNS_HEADER_LEN, fqdn)?;
+fn finish_query_payload(
+    dst: &mut [u8],
+    qname_end: usize,
+    options: QueryOptions,
+) -> Result<usize, WireError> {
     ensure_capacity(&dst[qname_end..], 4)?;
     dst[qname_end..qname_end + 2].copy_from_slice(&options.qtype.to_be_bytes());
     dst[qname_end + 2..qname_end + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
@@ -338,6 +529,95 @@ mod tests {
             0x00, 0x00, 0x00, 0x00,
         ];
         assert_eq!(&buf[..len], expected);
+    }
+
+    #[test]
+    fn same_apex_encoder_matches_general_payload() {
+        let encoder = SameApexQueryEncoder::new("celes.in.").expect("suffix should encode");
+        let options = QueryOptions::new(0x4321, 1, true, 1232);
+        let mut fast = [0u8; 128];
+        let mut general = [0u8; 128];
+
+        let fast_len = encoder
+            .try_write_query_payload(&mut fast, "www.celes.in.", options)
+            .expect("fast encode should succeed")
+            .expect("direct child should match cached suffix");
+        let general_len = write_query_payload(&mut general, "www.celes.in.", options)
+            .expect("general encode should succeed");
+
+        assert_eq!(fast_len, general_len);
+        assert_eq!(&fast[..fast_len], &general[..general_len]);
+
+        let recursive_fast_len = encoder
+            .try_write_recursive_a_payload(&mut fast, "www.celes.in.", 0x4321, true, true)
+            .expect("recursive fast encode should succeed")
+            .expect("direct child should match cached suffix");
+        assert_eq!(recursive_fast_len, general_len);
+        assert_eq!(&fast[..recursive_fast_len], &general[..general_len]);
+
+        let no_edns_options = QueryOptions::without_edns(0x4321, 1, true);
+        let recursive_no_edns_fast_len = encoder
+            .try_write_recursive_a_payload(&mut fast, "www.celes.in.", 0x4321, true, false)
+            .expect("recursive no-edns fast encode should succeed")
+            .expect("direct child should match cached suffix");
+        let general_no_edns_len =
+            write_query_payload(&mut general, "www.celes.in.", no_edns_options)
+                .expect("general no-edns encode should succeed");
+        assert_eq!(recursive_no_edns_fast_len, general_no_edns_len);
+        assert_eq!(
+            &fast[..recursive_no_edns_fast_len],
+            &general[..general_no_edns_len]
+        );
+        assert_eq!(encoder.suffix(), "celes.in.");
+    }
+
+    #[test]
+    fn same_apex_encoder_falls_back_for_other_shapes() {
+        let encoder = SameApexQueryEncoder::new("celes.in.").expect("suffix should encode");
+        let mut buf = [0u8; 128];
+        let options = QueryOptions::new(1, 1, true, 1232);
+
+        assert_eq!(
+            encoder
+                .try_write_query_payload(&mut buf, "deep.www.celes.in.", options)
+                .expect("fallback should not be an error"),
+            None
+        );
+        assert_eq!(
+            encoder
+                .try_write_query_payload(&mut buf, "www.example.", options)
+                .expect("fallback should not be an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn same_apex_question_matcher_detects_stale_questions() {
+        let encoder = SameApexQueryEncoder::new("celes.in.").expect("suffix should encode");
+        let mut payload = [0u8; 128];
+        let len = write_query_payload(
+            &mut payload,
+            "www.celes.in.",
+            QueryOptions::new(0x4321, 1, true, 1232),
+        )
+        .expect("query should encode");
+
+        assert_eq!(
+            encoder.recursive_a_question_matches(&payload[..len], "www.celes.in."),
+            Some(true)
+        );
+        assert_eq!(
+            encoder.recursive_a_question_matches(&payload[..len], "old.celes.in."),
+            Some(false)
+        );
+        assert_eq!(
+            encoder.recursive_a_question_matches(&payload[..len], "deep.www.celes.in."),
+            None
+        );
+        assert_eq!(
+            encoder.recursive_a_question_matches(&payload[..len], "www.example."),
+            None
+        );
     }
 
     #[test]

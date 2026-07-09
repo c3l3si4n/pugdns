@@ -61,7 +61,7 @@ pub fn run_doctor(config: &Config, source: Option<&DomainSource>) -> Vec<DoctorC
 ///
 /// Exit code compatible with process termination.
 pub fn render_doctor(checks: &[DoctorCheck]) -> i32 {
-    eprintln!("pugdns doctor");
+    eprintln!("Setup check");
     let mut failed = false;
     for check in checks {
         if check.status == DoctorStatus::Fail {
@@ -94,7 +94,7 @@ fn add_interface_check(config: &Config, checks: &mut Vec<DoctorCheck>) {
         checks.push(check(
             "interface",
             DoctorStatus::Fail,
-            "AF_XDP requires -interface",
+            "set --interface, or let pugdns auto-detect one from the default route",
         ));
         return;
     }
@@ -124,7 +124,11 @@ fn add_resolver_check(config: &Config, checks: &mut Vec<DoctorCheck>) {
         return;
     }
     if config.nameservers.is_empty() {
-        checks.push(check("resolvers", DoctorStatus::Fail, "no resolvers configured"));
+        checks.push(check(
+            "resolvers",
+            DoctorStatus::Fail,
+            "no resolvers configured",
+        ));
     } else {
         checks.push(check(
             "resolvers",
@@ -144,7 +148,11 @@ fn add_domain_check(source: Option<&DomainSource>, checks: &mut Vec<DoctorCheck>
         return;
     };
     match source.count() {
-        Ok(0) => checks.push(check("domain-input", DoctorStatus::Fail, "no domains found")),
+        Ok(0) => checks.push(check(
+            "domain-input",
+            DoctorStatus::Fail,
+            "no domains found",
+        )),
         Ok(count) => checks.push(check(
             "domain-input",
             DoctorStatus::Pass,
@@ -194,11 +202,7 @@ fn effective_uid_is_root() -> bool {
     status.lines().any(|line| line == "Uid:\t0\t0\t0\t0")
 }
 
-fn check(
-    name: impl Into<String>,
-    status: DoctorStatus,
-    detail: impl Into<String>,
-) -> DoctorCheck {
+fn check(name: impl Into<String>, status: DoctorStatus, detail: impl Into<String>) -> DoctorCheck {
     DoctorCheck {
         name: name.into(),
         status,

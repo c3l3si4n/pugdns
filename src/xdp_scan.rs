@@ -1,14 +1,15 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aya::maps::{Array as BpfArray, HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{Xdp, XdpFlags as AyaXdpFlags, links::FdLink};
@@ -20,10 +21,12 @@ use netring::afxdp::{XdpMode, XdpSocketBuilder};
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::dns_wire::{QueryOptions, write_query_payload};
-use crate::dnsmsg::{hickory_name_matches, normalize_dns_name, parse_message};
+use crate::dns_wire::{QueryOptions, SameApexQueryEncoder, write_query_payload};
+use crate::dnsmsg::{
+    hickory_name_matches, normalize_dns_name, normalize_dns_name_owned, parse_message,
+};
 use crate::input::{DomainSource, InputError};
-use crate::output::{OutputError, ResultWriter, WriterResult};
+use crate::output::{OutputError, ResultWriter, WriterResult, WriterStats};
 use crate::packet::{PacketFields, PacketTemplate};
 use crate::report::{NetworkCounters, RunCounters};
 use crate::resolver::{
@@ -31,11 +34,21 @@ use crate::resolver::{
     IterativeResolver, IterativeSnapshot, ResolveError, ResolveOutcome, ServerBatch,
 };
 use crate::scan::{
-    ScanResult, run_evented_iterative_scan_with_resolver, run_iterative_scan_with_resolver,
+    ScanResult, run_evented_iterative_scan_with_resolver, run_fused_iterative_scan_with_resolver,
+    run_iterative_scan_with_resolver,
+};
+use crate::warm_cache::{
+    DEFAULT_MAX_AUTHORITY_HEALTH, DEFAULT_MAX_NS_ADDRESSES, DEFAULT_MAX_ZONE_CUTS, WarmCache,
 };
 
 const FRAME_SIZE: usize = 2048;
-const XDP_FRAME_COUNT: usize = 32_768;
+const XDP_FRAME_COUNT: usize = 2_048;
+const XDP_FRAME_COUNT_ENV: &str = "PUGDNS_XDP_FRAME_COUNT";
+const RECURSIVE_DEDUPE_ENV: &str = "PUGDNS_RECURSIVE_DEDUPE";
+const RECURSIVE_RD_ENV: &str = "PUGDNS_RECURSIVE_RD";
+const RECURSIVE_EDNS_ENV: &str = "PUGDNS_RECURSIVE_EDNS";
+const RECURSIVE_FINAL_RETRY_ROUNDS_ENV: &str = "PUGDNS_RECURSIVE_FINAL_RETRY_ROUNDS";
+const RECURSIVE_FINAL_RETRY_COOLDOWN_MS_ENV: &str = "PUGDNS_RECURSIVE_FINAL_RETRY_COOLDOWN_MS";
 const DEFAULT_XDP_ENGINE_REQUEST_BATCH: usize = 1024;
 const BLOCKING_RESPONSE_CHANNEL_CAPACITY: usize = 16;
 const DNS_RING_META_LEN: usize = 12;
@@ -49,10 +62,9 @@ const PUGDNS_DNS_SOURCE_PORT_COUNT: usize =
     (PUGDNS_MAX_DNS_SOURCE_PORT - PUGDNS_MIN_DNS_SOURCE_PORT + 1) as usize;
 const MAX_PENDING_DNS_IDS: usize = u16::MAX as usize;
 const MAX_RECURSIVE_PENDING_QUERIES: usize = PUGDNS_DNS_SOURCE_PORT_COUNT * (u16::MAX as usize);
-const SELECTIVE_DNS_XDP_OBJECT: &[u8] = include_bytes_aligned!(concat!(
-    env!("OUT_DIR"),
-    "/selective_dns_xdp.o"
-));
+const WARM_CACHE_WRITE_INTERVAL_ENV: &str = "PUGDNS_WARM_CACHE_WRITE_INTERVAL_SECS";
+const SELECTIVE_DNS_XDP_OBJECT: &[u8] =
+    include_bytes_aligned!(concat!(env!("OUT_DIR"), "/selective_dns_xdp.o"));
 
 thread_local! {
     static XDP_RESPONSE_CHANNEL: RefCell<Option<XdpClientResponseChannel>> =
@@ -107,8 +119,7 @@ pub fn run_recursive_xdp_scan(
 ) -> Result<ScanResult, XdpScanError> {
     if config.resolve_mode != "recursive" {
         return Err(XdpScanError::Config(
-            "recursive AF_XDP scan requires -resolve-mode recursive"
-                .to_owned(),
+            "recursive AF_XDP scan requires -resolve-mode recursive".to_owned(),
         ));
     }
     let nameservers = config
@@ -121,22 +132,41 @@ pub fn run_recursive_xdp_scan(
         network_identity.dst_mac,
     );
     let mut runtime = build_xdp_runtime(config)?;
-    let writer = ResultWriter::start(config)?;
-    let writer_sender = writer.sender().ok_or(OutputError::Closed)?;
+    let discard_names_output = recursive_discard_names_output(config);
+    let writer = if discard_names_output {
+        None
+    } else {
+        Some(ResultWriter::start(config)?)
+    };
+    let writer_sender = writer.as_ref().and_then(ResultWriter::sender);
+    if !discard_names_output && writer_sender.is_none() {
+        return Err(OutputError::Closed.into());
+    }
+    let mut discard_saved = 0u64;
 
     let mut queue = VecDeque::new();
     source.for_each(|domain| {
-        queue.push_back(normalize_dns_name(&domain));
+        queue.push_back(normalize_dns_name_owned(domain));
         Ok(())
     })?;
 
     let inflight_limit = recursive_inflight_limit(config, nameservers.len());
     let retry_limit = recursive_retry_limit(config, inflight_limit);
-    let mut pending = RecursivePendingMap::with_capacity_and_hasher(
-        inflight_limit,
-        BuildIdentityHasher,
-    );
-    let mut seen = HashMap::<String, ()>::with_capacity(queue.len().min(1_000_000));
+    let mut pending =
+        RecursivePendingMap::with_capacity_and_hasher(inflight_limit, BuildIdentityHasher);
+    let same_apex_encoder = build_same_apex_encoder(&queue);
+    let recursive_rd = recursive_rd_enabled();
+    let recursive_edns = recursive_edns_enabled();
+    let mut seen = if recursive_dedupe_enabled() {
+        Some(
+            HashSet::<String, ahash::RandomState>::with_capacity_and_hasher(
+                queue.len().min(1_000_000),
+                ahash::RandomState::new(),
+            ),
+        )
+    } else {
+        None
+    };
     let resolver_lookup = nameservers
         .iter()
         .enumerate()
@@ -151,24 +181,29 @@ pub fn run_recursive_xdp_scan(
     let mut next_dns_id = 1u16;
     let mut next_source_port = PUGDNS_MIN_DNS_SOURCE_PORT;
     let mut next_ip_id = 1u16;
-    let mut resolver_index = queue.len().wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let mut resolver_index = queue
+        .len()
+        .wrapping_mul(1_664_525)
+        .wrapping_add(1_013_904_223);
     let mut payload = [0u8; 512];
     let mut frame = [0u8; FRAME_SIZE];
     let poll_timeout = Duration::from_millis(config.poll_timeout_ms);
+    let mut final_retry_rounds = recursive_final_retry_rounds();
+    let final_retry_cooldown = recursive_final_retry_cooldown();
+    let mut final_retry_domains = Vec::<String>::new();
 
     while !queue.is_empty() || !pending.is_empty() {
         while pending.len() < inflight_limit && !queue.is_empty() {
             let Some(domain) = queue.pop_front() else {
                 break;
             };
-            if seen.contains_key(&domain) {
+            if let Some(seen) = &mut seen
+                && !seen.insert(domain.clone())
+            {
                 continue;
             }
-            let key = next_available_recursive_key(
-                &pending,
-                &mut next_dns_id,
-                &mut next_source_port,
-            );
+            let key =
+                next_available_recursive_key(&pending, &mut next_dns_id, &mut next_source_port);
             let dns_id = engine_key_dns_id(key);
             let source_port = engine_key_source_port(key);
             let selected_resolver = select_recursive_resolver(
@@ -191,6 +226,9 @@ pub fn run_recursive_xdp_scan(
                 source_port,
                 dns_id,
                 next_ip_id,
+                same_apex_encoder.as_ref(),
+                recursive_rd,
+                recursive_edns,
             ) {
                 Ok(sent) => sent,
                 Err(source) => {
@@ -201,7 +239,6 @@ pub fn run_recursive_xdp_scan(
             if let Some(frame_len) = sent {
                 let sent_at = Instant::now();
                 next_ip_id = next_ip_id.wrapping_add(1);
-                seen.insert(domain.clone(), ());
                 counters.unique += 1;
                 resolver_pool.record_sent(selected_resolver);
                 network.tx_packets += 1;
@@ -222,6 +259,9 @@ pub fn run_recursive_xdp_scan(
             } else {
                 runtime.rx.deactivate_query(source_port, dns_id);
                 network.tx_drops += 1;
+                if let Some(seen) = &mut seen {
+                    seen.remove(&domain);
+                }
                 queue.push_front(domain);
                 break;
             }
@@ -231,15 +271,18 @@ pub fn run_recursive_xdp_scan(
             .flush()
             .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
 
-        drain_xdp_responses(
+        let drained_responses = drain_xdp_responses(
             &mut runtime.rx,
             &mut pending,
-            &writer_sender,
+            writer_sender.as_ref(),
+            &mut discard_saved,
             &mut counters,
             &mut network,
             &resolver_lookup,
             &mut resolver_pool,
             config.adaptive_ewma_alpha,
+            config.output_mode == "names",
+            same_apex_encoder.as_ref(),
         )?;
         retry_due_queries(
             config,
@@ -256,15 +299,43 @@ pub fn run_recursive_xdp_scan(
             &mut resolver_pool,
             &mut resolver_index,
             retry_limit,
+            same_apex_encoder.as_ref(),
+            recursive_rd,
+            recursive_edns,
+            &mut final_retry_domains,
         )?;
+        if pending.is_empty()
+            && queue.is_empty()
+            && final_retry_rounds > 0
+            && !final_retry_domains.is_empty()
+        {
+            final_retry_rounds -= 1;
+            requeue_recursive_final_retries(
+                &mut queue,
+                &mut seen,
+                &mut counters,
+                &mut final_retry_domains,
+                final_retry_cooldown,
+            );
+            continue;
+        }
         if pending.is_empty() {
             continue;
         }
-        runtime.rx.poll(poll_timeout);
+        if drained_responses == 0 {
+            runtime.rx.poll(poll_timeout);
+        }
     }
 
     drop(writer_sender);
-    let writer_stats = writer.finish()?;
+    let writer_stats = if let Some(writer) = writer {
+        writer.finish()?
+    } else {
+        WriterStats {
+            saved: discard_saved,
+            ..WriterStats::default()
+        }
+    };
     Ok(ScanResult {
         counters,
         network,
@@ -299,26 +370,44 @@ pub fn run_iterative_xdp_scan(
         ));
     }
     let engine = XdpDnsEngine::start(config, Ipv4Addr::new(198, 41, 0, 4))?;
-    let client = engine.client().ok_or_else(|| {
-        XdpScanError::Xdp("AF_XDP DNS engine did not expose a client".to_owned())
-    })?;
+    let client = engine
+        .client()
+        .ok_or_else(|| XdpScanError::Xdp("AF_XDP DNS engine did not expose a client".to_owned()))?;
     let resolver = Arc::new(IterativeResolver::with_client(
         config,
         Arc::new(client.clone()),
     ));
-    resolver.start_background_address_workers();
-    let mut result = if iterative_evented_scan_enabled() {
-        run_evented_iterative_scan_with_resolver(
+    let (warm_cache_loaded, warm_cache_skipped) = load_iterative_warm_cache(config, &resolver);
+    let mut result = match iterative_engine(config) {
+        "fused" => run_fused_iterative_scan_with_resolver(
             config,
             source,
             total_domains,
             Arc::clone(&resolver),
             &client,
-        )
-    } else {
-        run_iterative_scan_with_resolver(config, source, total_domains, Arc::clone(&resolver))
+        ),
+        "evented" => {
+            resolver.start_background_address_workers();
+            run_evented_iterative_scan_with_resolver(
+                config,
+                source,
+                total_domains,
+                Arc::clone(&resolver),
+                &client,
+            )
+        }
+        "legacy" => {
+            resolver.start_background_address_workers();
+            run_iterative_scan_with_resolver(config, source, total_domains, Arc::clone(&resolver))
+        }
+        _ => unreachable!("config validation restricts iterative_engine"),
     }
     .map_err(|source| XdpScanError::Xdp(source.to_string()));
+    let warm_cache_written = if result.is_ok() {
+        write_iterative_warm_cache(config, &resolver)
+    } else {
+        0
+    };
     drop(resolver);
     drop(client);
     let stats = engine.shutdown();
@@ -366,13 +455,118 @@ pub fn run_iterative_xdp_scan(
         scan.iterative.xdp_client_spin_max_nanos = stats.client_spin_max_nanos;
         scan.iterative.xdp_client_send_wait_nanos = stats.client_send_wait_nanos;
         scan.iterative.xdp_client_send_wait_max_nanos = stats.client_send_wait_max_nanos;
+        scan.iterative.warm_cache_loaded = warm_cache_loaded;
+        scan.iterative.warm_cache_written = warm_cache_written;
+        scan.iterative.warm_cache_skipped = warm_cache_skipped;
     }
     result
 }
 
-fn iterative_evented_scan_enabled() -> bool {
-    std::env::var("PUGDNS_EVENTED_ITERATIVE_SCAN")
-        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+fn iterative_engine(config: &Config) -> &str {
+    match config.iterative_engine.as_str() {
+        "evented" => "evented",
+        "legacy" => "legacy",
+        _ => "fused",
+    }
+}
+
+fn load_iterative_warm_cache(config: &Config, resolver: &IterativeResolver) -> (u64, u64) {
+    if !config.warm_cache_enabled || config.warm_cache_file.trim().is_empty() {
+        return (0, 1);
+    }
+    let content = match fs::read_to_string(&config.warm_cache_file) {
+        Ok(content) => content,
+        Err(_) => return (0, 1),
+    };
+    let now = SystemTime::now();
+    let cache = match WarmCache::from_json(&content, now) {
+        Ok(cache) => cache,
+        Err(_) => return (0, 1),
+    };
+    (resolver.load_warm_cache(&cache, now) as u64, 0)
+}
+
+fn write_iterative_warm_cache(config: &Config, resolver: &IterativeResolver) -> u64 {
+    if !config.warm_cache_enabled || config.warm_cache_file.trim().is_empty() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let path = Path::new(&config.warm_cache_file);
+    if should_skip_warm_cache_write(path, now) {
+        return 0;
+    }
+    let mut cache = resolver.export_warm_cache(now);
+    cache.trim_to_limits(
+        DEFAULT_MAX_ZONE_CUTS,
+        DEFAULT_MAX_NS_ADDRESSES,
+        DEFAULT_MAX_AUTHORITY_HEALTH,
+    );
+    let count = cache.entry_count() as u64;
+    let Ok(json) = cache.to_json(now) else {
+        return 0;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return 0;
+    }
+    if write_file_atomic(path, json.as_bytes()).is_ok() {
+        count
+    } else {
+        0
+    }
+}
+
+fn should_skip_warm_cache_write(path: &Path, now: SystemTime) -> bool {
+    let interval = warm_cache_write_interval();
+    if interval.is_zero() {
+        return false;
+    }
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(modified) else {
+        return false;
+    };
+    age < interval
+}
+
+fn warm_cache_write_interval() -> Duration {
+    env::var(WARM_CACHE_WRITE_INTERVAL_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::ZERO)
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let temp_path = temp_path_for(path);
+    fs::write(&temp_path, content)?;
+    fs::rename(&temp_path, path).or_else(|error| {
+        let _ = fs::remove_file(&temp_path);
+        Err(error)
+    })
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("iterative-warm-cache.json");
+    path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()))
+}
+
+fn build_same_apex_encoder(queue: &VecDeque<String>) -> Option<SameApexQueryEncoder> {
+    let first = queue.front()?;
+    let suffix_start = first.find('.')?.saturating_add(1);
+    if suffix_start >= first.len() {
+        return None;
+    }
+    SameApexQueryEncoder::new(&first[suffix_start..]).ok()
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -386,6 +580,9 @@ fn send_xdp_query(
     source_port: u16,
     dns_id: u16,
     ip_id: u16,
+    same_apex_encoder: Option<&SameApexQueryEncoder>,
+    recursion_desired: bool,
+    edns_enabled: bool,
 ) -> Result<Option<usize>, XdpScanError> {
     let frame_len = write_xdp_query_frame(
         template,
@@ -397,8 +594,9 @@ fn send_xdp_query(
         source_port,
         ip_id,
         DNS_QTYPE_A,
-        true,
-        true,
+        recursion_desired,
+        edns_enabled,
+        same_apex_encoder,
     )?;
     let queued = socket
         .send(&frame[..frame_len])
@@ -412,7 +610,11 @@ fn send_xdp_query(
     let queued = socket
         .send(&frame[..frame_len])
         .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-    if queued { Ok(Some(frame_len)) } else { Ok(None) }
+    if queued {
+        Ok(Some(frame_len))
+    } else {
+        Ok(None)
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -428,17 +630,34 @@ fn write_xdp_query_frame(
     qtype: u16,
     recursion_desired: bool,
     edns_enabled: bool,
+    same_apex_encoder: Option<&SameApexQueryEncoder>,
 ) -> Result<usize, XdpScanError> {
     let options = if edns_enabled {
         QueryOptions::new(dns_id, qtype, recursion_desired, 1232)
     } else {
         QueryOptions::without_edns(dns_id, qtype, recursion_desired)
     };
-    let payload_len = write_query_payload(
-        payload,
-        domain,
-        options,
-    )?;
+    let payload_len = if let Some(encoder) = same_apex_encoder {
+        if qtype == DNS_QTYPE_A {
+            match encoder.try_write_recursive_a_payload(
+                payload,
+                domain,
+                dns_id,
+                recursion_desired,
+                edns_enabled,
+            )? {
+                Some(len) => len,
+                None => write_query_payload(payload, domain, options)?,
+            }
+        } else {
+            match encoder.try_write_query_payload(payload, domain, options)? {
+                Some(len) => len,
+                None => write_query_payload(payload, domain, options)?,
+            }
+        }
+    } else {
+        write_query_payload(payload, domain, options)?
+    };
     let frame_len = template.write_dns_packet(
         frame,
         &payload[..payload_len],
@@ -456,20 +675,25 @@ fn write_xdp_query_frame(
 fn drain_xdp_responses(
     rx: &mut DnsRingProgram,
     pending: &mut RecursivePendingMap,
-    writer: &crate::output::ResultWriterSender,
+    writer: Option<&crate::output::ResultWriterSender>,
+    discard_saved: &mut u64,
     counters: &mut RunCounters,
     network: &mut NetworkCounters,
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
     resolver_pool: &mut RecursiveResolverPool,
     ewma_alpha: f64,
-) -> Result<(), XdpScanError> {
+    names_output: bool,
+    same_apex_encoder: Option<&SameApexQueryEncoder>,
+) -> Result<usize, XdpScanError> {
     let mut write_error = None;
+    let mut drained_events = 0usize;
     let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
     let mut completed_keys = Vec::new();
     rx.drain_events(|event| {
         let Some(event) = event else {
             return;
         };
+        drained_events = drained_events.saturating_add(1);
         let payload = event.payload;
         if payload.len() < 2 {
             return;
@@ -481,26 +705,71 @@ fn drain_xdp_responses(
         };
         network.rx_packets += 1;
         network.rx_bytes += payload.len() as u64;
+        if names_output {
+            let question_match = same_apex_encoder
+                .and_then(|encoder| encoder.recursive_a_question_matches(&payload, &query.domain))
+                .map(|matches| {
+                    if matches {
+                        WireQuestionMatch::Match
+                    } else {
+                        WireQuestionMatch::Mismatch
+                    }
+                })
+                .unwrap_or_else(|| wire_question_match(&payload, &query.domain, RecordType::A));
+            match question_match {
+                WireQuestionMatch::Match => {
+                    record_recursive_success(
+                        &query,
+                        key,
+                        event.source_ip,
+                        resolver_lookup,
+                        resolver_pool,
+                        counters,
+                        ewma_alpha,
+                        deactivate_completed,
+                        &mut completed_keys,
+                    );
+                    let rcode = u16::from(payload[3] & 0x0f);
+                    if let Some(writer) = writer {
+                        if let Err(source) = writer.send_name(query.domain, rcode) {
+                            write_error = Some(source);
+                            return;
+                        }
+                    } else {
+                        *discard_saved = discard_saved.saturating_add(1);
+                    }
+                    return;
+                }
+                WireQuestionMatch::Mismatch => {
+                    pending.insert(key, query);
+                    return;
+                }
+                WireQuestionMatch::Undecidable => {
+                    let mut query = query;
+                    query.due = Instant::now();
+                    query.timeout_recorded = false;
+                    pending.insert(key, query);
+                    return;
+                }
+            }
+        }
         match parse_message(&payload) {
             Ok(message) => {
-                let resolver_index = resolver_lookup
-                    .get(&event.source_ip)
-                    .copied()
-                    .unwrap_or(query.server_index);
-                let sent_at = if Some(resolver_index) == query.previous_server_index {
-                    query.previous_sent_at.unwrap_or(query.sent_at)
-                } else {
-                    query.sent_at
+                record_recursive_success(
+                    &query,
+                    key,
+                    event.source_ip,
+                    resolver_lookup,
+                    resolver_pool,
+                    counters,
+                    ewma_alpha,
+                    deactivate_completed,
+                    &mut completed_keys,
+                );
+                let Some(writer) = writer else {
+                    write_error = Some(OutputError::Closed);
+                    return;
                 };
-                resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
-                if resolver_index != query.server_index {
-                    resolver_pool.record_abandoned(query.server_index);
-                }
-                if deactivate_completed {
-                    completed_keys.push(key);
-                }
-                counters.successful += 1;
-                counters.processed += 1;
                 if let Err(source) = writer.send(WriterResult::new(query.domain, message)) {
                     write_error = Some(source);
                     return;
@@ -522,7 +791,39 @@ fn drain_xdp_responses(
     if let Some(source) = write_error {
         return Err(source.into());
     }
-    Ok(())
+    Ok(drained_events)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn record_recursive_success(
+    query: &PendingQuery,
+    key: EngineQueryKey,
+    source_ip: Ipv4Addr,
+    resolver_lookup: &HashMap<Ipv4Addr, usize>,
+    resolver_pool: &mut RecursiveResolverPool,
+    counters: &mut RunCounters,
+    ewma_alpha: f64,
+    deactivate_completed: bool,
+    completed_keys: &mut Vec<EngineQueryKey>,
+) {
+    let resolver_index = resolver_lookup
+        .get(&source_ip)
+        .copied()
+        .unwrap_or(query.server_index);
+    let sent_at = if Some(resolver_index) == query.previous_server_index {
+        query.previous_sent_at.unwrap_or(query.sent_at)
+    } else {
+        query.sent_at
+    };
+    resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
+    if resolver_index != query.server_index {
+        resolver_pool.record_abandoned(query.server_index);
+    }
+    if deactivate_completed {
+        completed_keys.push(key);
+    }
+    counters.successful += 1;
+    counters.processed += 1;
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -541,6 +842,10 @@ fn retry_due_queries(
     resolver_pool: &mut RecursiveResolverPool,
     resolver_cursor: &mut usize,
     retry_limit: usize,
+    same_apex_encoder: Option<&SameApexQueryEncoder>,
+    recursion_desired: bool,
+    edns_enabled: bool,
+    final_retry_domains: &mut Vec<String>,
 ) -> Result<(), XdpScanError> {
     let now = Instant::now();
     let defer_due = now + Duration::from_millis(25);
@@ -558,11 +863,12 @@ fn retry_due_queries(
                 resolver_pool.record_timeout(query.server_index, now, config.adaptive_ewma_alpha);
             }
             let removed = pending.remove(&key);
-            if removed.is_some() {
+            if let Some(query) = removed {
                 rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
                 counters.failed += 1;
                 counters.failed_timeout += 1;
                 counters.processed += 1;
+                final_retry_domains.push(query.domain);
             }
             continue;
         }
@@ -594,6 +900,9 @@ fn retry_due_queries(
             engine_key_source_port(key),
             engine_key_dns_id(key),
             *next_ip_id,
+            same_apex_encoder,
+            recursion_desired,
+            edns_enabled,
         )?;
         if let Some(frame_len) = sent {
             let sent_at = Instant::now();
@@ -629,10 +938,80 @@ fn build_xdp_socket(config: &Config) -> Result<netring::XdpSocket, XdpScanError>
         .interface(&config.nic)
         .queue_id(config.queue_id)
         .frame_size(FRAME_SIZE)
-        .frame_count(XDP_FRAME_COUNT)
+        .frame_count(xdp_frame_count())
         .mode(XdpMode::Tx)
         .build()
         .map_err(|source| XdpScanError::Xdp(source.to_string()))
+}
+
+fn xdp_frame_count() -> usize {
+    env::var(XDP_FRAME_COUNT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(XDP_FRAME_COUNT)
+}
+
+fn recursive_dedupe_enabled() -> bool {
+    env::var(RECURSIVE_DEDUPE_ENV)
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
+        .unwrap_or(false)
+}
+
+fn recursive_rd_enabled() -> bool {
+    env::var(RECURSIVE_RD_ENV)
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
+        .unwrap_or(false)
+}
+
+fn recursive_edns_enabled() -> bool {
+    env::var(RECURSIVE_EDNS_ENV)
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
+        .unwrap_or(false)
+}
+
+fn recursive_discard_names_output(config: &Config) -> bool {
+    config.output_mode == "names"
+        && config.skip_codes.is_empty()
+        && (config.output_file.is_empty() || config.output_file == "/dev/null")
+}
+
+fn recursive_final_retry_rounds() -> usize {
+    env::var(RECURSIVE_FINAL_RETRY_ROUNDS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+}
+
+fn recursive_final_retry_cooldown() -> Duration {
+    env::var(RECURSIVE_FINAL_RETRY_COOLDOWN_MS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+fn requeue_recursive_final_retries(
+    queue: &mut VecDeque<String>,
+    seen: &mut Option<HashSet<String, ahash::RandomState>>,
+    counters: &mut RunCounters,
+    final_retry_domains: &mut Vec<String>,
+    cooldown: Duration,
+) {
+    if !cooldown.is_zero() {
+        thread::sleep(cooldown);
+    }
+    let retry_count = final_retry_domains.len() as u64;
+    counters.failed = counters.failed.saturating_sub(retry_count);
+    counters.failed_timeout = counters.failed_timeout.saturating_sub(retry_count);
+    counters.processed = counters.processed.saturating_sub(retry_count);
+    counters.unique = counters.unique.saturating_sub(retry_count);
+    for domain in final_retry_domains.drain(..) {
+        if let Some(seen) = seen.as_mut() {
+            seen.remove(&domain);
+        }
+        queue.push_back(domain);
+    }
 }
 
 struct XdpRuntime {
@@ -654,9 +1033,8 @@ struct DnsRingProgram {
 
 impl DnsRingProgram {
     fn attach(config: &Config) -> Result<Self, XdpScanError> {
-        let mut bpf = Ebpf::load(SELECTIVE_DNS_XDP_OBJECT).map_err(|source| {
-            XdpScanError::Xdp(format!("loading selective DNS XDP: {source}"))
-        })?;
+        let mut bpf = Ebpf::load(SELECTIVE_DNS_XDP_OBJECT)
+            .map_err(|source| XdpScanError::Xdp(format!("loading selective DNS XDP: {source}")))?;
         let active_filter_mode = active_filter_mode(config);
         let program_name = match active_filter_mode {
             ActiveFilterMode::None => "xdp_sock_prog",
@@ -674,9 +1052,11 @@ impl DnsRingProgram {
             program
                 .load()
                 .map_err(|source| XdpScanError::Xdp(format!("loading XDP program: {source}")))?;
-            let link_id = program.attach(&config.nic, aya_xdp_flags(config)).map_err(|source| {
-                XdpScanError::Xdp(format!("attaching XDP program to {}: {source}", config.nic))
-            })?;
+            let link_id = program
+                .attach(&config.nic, aya_xdp_flags(config))
+                .map_err(|source| {
+                    XdpScanError::Xdp(format!("attaching XDP program to {}: {source}", config.nic))
+                })?;
             program
                 .take_link(link_id)
                 .map_err(|source| XdpScanError::Xdp(source.to_string()))?
@@ -933,12 +1313,12 @@ fn validate_source_port_window() -> Result<(), XdpScanError> {
             "invalid /proc/sys/net/ipv4/ip_local_port_range".to_owned(),
         ));
     }
-    let local_min = fields[0].parse::<u16>().map_err(|_| {
-        XdpScanError::Network("invalid local ephemeral port minimum".to_owned())
-    })?;
-    let local_max = fields[1].parse::<u16>().map_err(|_| {
-        XdpScanError::Network("invalid local ephemeral port maximum".to_owned())
-    })?;
+    let local_min = fields[0]
+        .parse::<u16>()
+        .map_err(|_| XdpScanError::Network("invalid local ephemeral port minimum".to_owned()))?;
+    let local_max = fields[1]
+        .parse::<u16>()
+        .map_err(|_| XdpScanError::Network("invalid local ephemeral port maximum".to_owned()))?;
     if ranges_overlap(
         local_min,
         local_max,
@@ -1050,7 +1430,10 @@ impl RecursiveResolverPool {
         state.ewma_success = recursive_ewma(state.ewma_success, 0.0, alpha);
         if state.consecutive_timeouts >= 3 {
             let failures = u64::from(state.consecutive_timeouts);
-            let cooldown_ms = failures.saturating_mul(failures).saturating_mul(25).min(2_000);
+            let cooldown_ms = failures
+                .saturating_mul(failures)
+                .saturating_mul(25)
+                .min(2_000);
             let cooldown = Duration::from_millis(cooldown_ms);
             state.dead_until = Some(now + cooldown);
         }
@@ -1211,22 +1594,19 @@ fn recursive_resolver_score(
 
     match config.adaptive_goal.as_str() {
         "throughput" => {
-            (2.5 * ewma_success) + (1.5 * success_rate)
-                + (exploration_weight * exploration_bonus)
+            (2.5 * ewma_success) + (1.5 * success_rate) + (exploration_weight * exploration_bonus)
                 - (0.5 * rtt_penalty)
                 - in_flight_penalty
                 - (0.5 * failure_penalty)
         }
         "yield" => {
-            (4.0 * ewma_success) + (3.0 * success_rate)
-                + (exploration_weight * exploration_bonus)
+            (4.0 * ewma_success) + (3.0 * success_rate) + (exploration_weight * exploration_bonus)
                 - rtt_penalty
                 - in_flight_penalty
                 - failure_penalty
         }
         _ => {
-            (3.0 * ewma_success) + (2.0 * success_rate)
-                + (exploration_weight * exploration_bonus)
+            (3.0 * ewma_success) + (2.0 * success_rate) + (exploration_weight * exploration_bonus)
                 - (0.75 * rtt_penalty)
                 - in_flight_penalty
                 - failure_penalty
@@ -1297,12 +1677,18 @@ fn recursive_retry_timeout(config: &Config, state: Option<&RecursiveResolverStat
     }
     let min_nanos = duration_nanos_f64(config.adaptive_min_retry);
     let max_nanos = duration_nanos_f64(config.adaptive_max_retry);
-    let capped = timeout_nanos.clamp(min_nanos, max_nanos).min(u64::MAX as f64);
+    let capped = timeout_nanos
+        .clamp(min_nanos, max_nanos)
+        .min(u64::MAX as f64);
     Duration::from_nanos(capped as u64)
 }
 
 fn recursive_weighted_duration(current: Duration, sample: Duration, alpha: f64) -> Duration {
-    let nanos = recursive_ewma(duration_nanos_f64(current), duration_nanos_f64(sample), alpha);
+    let nanos = recursive_ewma(
+        duration_nanos_f64(current),
+        duration_nanos_f64(sample),
+        alpha,
+    );
     let capped = nanos.min(u64::MAX as f64);
     Duration::from_nanos(capped as u64)
 }
@@ -1338,12 +1724,7 @@ fn record_atomic_timed_call(
 fn atomic_max(target: &AtomicU64, value: u64) {
     let mut current = target.load(Ordering::Relaxed);
     while value > current {
-        match target.compare_exchange_weak(
-            current,
-            value,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match target.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => break,
             Err(observed) => current = observed,
         }
@@ -1385,8 +1766,13 @@ impl XdpDnsEngine {
         );
         let runtime = build_xdp_runtime(config)?;
         let filter_mode = runtime.rx.active_filter_mode;
-        let (sender, receiver) =
-            bounded::<XdpEngineRequest>(config.inflight_limit.clamp(1024, 65_536));
+        let request_capacity = if config.inflight_limit == 0 {
+            config.max_batch_size
+        } else {
+            config.inflight_limit
+        }
+        .clamp(1024, 65_536);
+        let (sender, receiver) = bounded::<XdpEngineRequest>(request_capacity);
         let timeout = if config.resolve_mode == "iterative" {
             config.iterative_timeout
         } else {
@@ -1545,9 +1931,7 @@ impl XdpEngineStats {
             client_spin_nanos: self.client_spin_nanos.load(Ordering::Relaxed),
             client_spin_max_nanos: self.client_spin_max_nanos.load(Ordering::Relaxed),
             client_send_wait_nanos: self.client_send_wait_nanos.load(Ordering::Relaxed),
-            client_send_wait_max_nanos: self
-                .client_send_wait_max_nanos
-                .load(Ordering::Relaxed),
+            client_send_wait_max_nanos: self.client_send_wait_max_nanos.load(Ordering::Relaxed),
         }
     }
 }
@@ -1565,7 +1949,9 @@ struct EngineRuntimeCounters {
 
 impl EngineRuntimeCounters {
     fn publish(&self, stats: &XdpEngineStats) {
-        stats.ring_records.store(self.ring_records, Ordering::Relaxed);
+        stats
+            .ring_records
+            .store(self.ring_records, Ordering::Relaxed);
         stats
             .malformed_records
             .store(self.malformed_records, Ordering::Relaxed);
@@ -1578,14 +1964,12 @@ impl EngineRuntimeCounters {
         stats
             .question_mismatches
             .store(self.question_mismatches, Ordering::Relaxed);
-        stats.deferred_negative_responses.store(
-            self.deferred_negative_responses,
-            Ordering::Relaxed,
-        );
-        stats.returned_negative_responses.store(
-            self.returned_negative_responses,
-            Ordering::Relaxed,
-        );
+        stats
+            .deferred_negative_responses
+            .store(self.deferred_negative_responses, Ordering::Relaxed);
+        stats
+            .returned_negative_responses
+            .store(self.returned_negative_responses, Ordering::Relaxed);
     }
 }
 
@@ -1975,9 +2359,9 @@ impl XdpDnsClient {
                 response_tx: channel.sender.clone(),
             };
             let send_started = self.timings_enabled.then(Instant::now);
-            self.sender.send(request).map_err(|_| {
-                ResolveError::Transport("AF_XDP DNS engine is stopped".to_owned())
-            })?;
+            self.sender
+                .send(request)
+                .map_err(|_| ResolveError::Transport("AF_XDP DNS engine is stopped".to_owned()))?;
             if let Some(send_started) = send_started {
                 record_atomic_duration(
                     &self.stats.client_send_wait_nanos,
@@ -2004,7 +2388,9 @@ impl XdpDnsClient {
                             return response.result.and_then(parse_engine_outcome);
                         }
                         Ok(_) => {
-                            self.stats.client_stale_responses.fetch_add(1, Ordering::Relaxed);
+                            self.stats
+                                .client_stale_responses
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                         Err(TryRecvError::Empty) => {
                             if Instant::now() >= spin_deadline {
@@ -2032,7 +2418,9 @@ impl XdpDnsClient {
                         return response.result.and_then(parse_engine_outcome);
                     }
                     Ok(_) => {
-                        self.stats.client_stale_responses.fetch_add(1, Ordering::Relaxed);
+                        self.stats
+                            .client_stale_responses
+                            .fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     Err(_) => {
@@ -2080,7 +2468,9 @@ impl XdpDnsClient {
             return;
         }
         if timed_out {
-            self.stats.client_wait_timeouts.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .client_wait_timeouts
+                .fetch_add(1, Ordering::Relaxed);
         }
         record_atomic_duration(
             &self.stats.client_wait_nanos,
@@ -2243,10 +2633,8 @@ fn run_xdp_engine(
     stats: Arc<XdpEngineStats>,
     timings_enabled: bool,
 ) {
-    let mut pending = EnginePendingMap::with_capacity_and_hasher(
-        MAX_PENDING_DNS_IDS,
-        BuildIdentityHasher,
-    );
+    let mut pending =
+        EnginePendingMap::with_capacity_and_hasher(MAX_PENDING_DNS_IDS, BuildIdentityHasher);
     let mut expirations = VecDeque::<EngineDeadline>::new();
     let mut hedges = VecDeque::<EngineDeadline>::new();
     let mut completed_keys = Vec::with_capacity(DEFAULT_XDP_ENGINE_REQUEST_BATCH);
@@ -2452,14 +2840,12 @@ fn run_xdp_engine(
     stats
         .engine_tx_drops
         .store(engine_tx_drops, Ordering::Relaxed);
-    stats.engine_pending_high_water.store(
-        engine_pending_high_water as u64,
-        Ordering::Relaxed,
-    );
-    stats.engine_request_backlog_high_water.store(
-        engine_request_backlog_high_water as u64,
-        Ordering::Relaxed,
-    );
+    stats
+        .engine_pending_high_water
+        .store(engine_pending_high_water as u64, Ordering::Relaxed);
+    stats
+        .engine_request_backlog_high_water
+        .store(engine_request_backlog_high_water as u64, Ordering::Relaxed);
     stats
         .engine_request_batch
         .store(request_batch as u64, Ordering::Relaxed);
@@ -2741,6 +3127,7 @@ fn send_xdp_engine_query(
         qtype,
         recursion_desired,
         edns_enabled,
+        None,
     )?;
     *next_ip_id = (*next_ip_id).wrapping_add(1);
     match send_xdp_engine_frame(socket, &frame[..frame_len]) {
@@ -3131,9 +3518,7 @@ fn expire_engine_queries(
         let should_expire = pending
             .get(&expiration.key)
             .is_some_and(|query| query.deadline == expiration.deadline);
-        if should_expire
-            && let Some(query) = pending.remove(&expiration.key)
-        {
+        if should_expire && let Some(query) = pending.remove(&expiration.key) {
             rx.deactivate_query(
                 engine_key_source_port(expiration.key),
                 engine_key_dns_id(expiration.key),
@@ -3210,10 +3595,9 @@ impl NetworkIdentity {
         let src_ip = if config.src_ip.is_empty() {
             discover_interface_ipv4(&config.nic)?
         } else {
-            config
-                .src_ip
-                .parse::<Ipv4Addr>()
-                .map_err(|_| XdpScanError::Network(format!("invalid source IPv4 {}", config.src_ip)))?
+            config.src_ip.parse::<Ipv4Addr>().map_err(|_| {
+                XdpScanError::Network(format!("invalid source IPv4 {}", config.src_ip))
+            })?
         };
         let src_mac = if config.src_mac.is_empty() {
             read_interface_mac(&config.nic)?
@@ -3266,7 +3650,9 @@ fn read_interface_mac(interface: &str) -> Result<[u8; 6], XdpScanError> {
 fn parse_mac(value: &str) -> Result<[u8; 6], XdpScanError> {
     let parts = value.split(':').collect::<Vec<&str>>();
     if parts.len() != 6 {
-        return Err(XdpScanError::Network(format!("invalid MAC address {value}")));
+        return Err(XdpScanError::Network(format!(
+            "invalid MAC address {value}"
+        )));
     }
     let mut out = [0u8; 6];
     for (index, part) in parts.iter().enumerate() {
@@ -3326,6 +3712,9 @@ mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::Name;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn evented_test_client() -> (XdpDnsClient, Receiver<XdpEngineRequest>) {
         let (sender, receiver) = bounded(8);
@@ -3364,13 +3753,15 @@ mod tests {
                 .expect("channel should accept entries within capacity");
         }
 
-        assert!(channel
-            .sender
-            .try_send(XdpEngineResponse {
-                sequence: BLOCKING_RESPONSE_CHANNEL_CAPACITY as u64,
-                result: Err(ResolveError::Timeout),
-            })
-                .is_err());
+        assert!(
+            channel
+                .sender
+                .try_send(XdpEngineResponse {
+                    sequence: BLOCKING_RESPONSE_CHANNEL_CAPACITY as u64,
+                    result: Err(ResolveError::Timeout),
+                })
+                .is_err()
+        );
     }
 
     #[test]
@@ -3398,6 +3789,24 @@ mod tests {
     }
 
     #[test]
+    fn recursive_hot_path_defaults_match_same_apex_profile() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        unsafe {
+            env::remove_var(XDP_FRAME_COUNT_ENV);
+            env::remove_var(RECURSIVE_DEDUPE_ENV);
+            env::remove_var(RECURSIVE_RD_ENV);
+            env::remove_var(RECURSIVE_EDNS_ENV);
+            env::remove_var(RECURSIVE_FINAL_RETRY_ROUNDS_ENV);
+        }
+
+        assert_eq!(xdp_frame_count(), 2048);
+        assert!(!recursive_dedupe_enabled());
+        assert!(!recursive_rd_enabled());
+        assert!(!recursive_edns_enabled());
+        assert_eq!(recursive_final_retry_rounds(), 1);
+    }
+
+    #[test]
     fn iterative_filter_defaults_to_no_active_query_map() {
         let config = Config {
             resolve_mode: "iterative".to_owned(),
@@ -3408,12 +3817,24 @@ mod tests {
     }
 
     #[test]
+    fn iterative_engine_selection_defaults_to_fused_with_rollbacks() {
+        let mut config = Config {
+            resolve_mode: "iterative".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(iterative_engine(&config), "fused");
+
+        config.iterative_engine = "evented".to_owned();
+        assert_eq!(iterative_engine(&config), "evented");
+
+        config.iterative_engine = "legacy".to_owned();
+        assert_eq!(iterative_engine(&config), "legacy");
+    }
+
+    #[test]
     fn xdp_ring_poll_timeout_accepts_zero_for_nonblocking_poll() {
         assert_eq!(DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT, Duration::ZERO);
-        assert_eq!(
-            parse_xdp_ring_poll_timeout(Some("0")),
-            Some(Duration::ZERO)
-        );
+        assert_eq!(parse_xdp_ring_poll_timeout(Some("0")), Some(Duration::ZERO));
         assert_eq!(
             parse_xdp_ring_poll_timeout(Some("250")),
             Some(Duration::from_micros(250))
@@ -3464,7 +3885,11 @@ mod tests {
         assert_eq!(outcome.network.tx_packets, 3);
         assert_eq!(outcome.responder, Some(Ipv4Addr::new(192, 0, 2, 53)));
         assert_eq!(outcome.rtt, Some(Duration::from_millis(2)));
-        assert!(message_matches_query(&outcome.message, "example.com.", RecordType::A));
+        assert!(message_matches_query(
+            &outcome.message,
+            "example.com.",
+            RecordType::A
+        ));
     }
 
     #[test]
@@ -3506,7 +3931,9 @@ mod tests {
         assert_eq!(submitted.timeout(), timeout);
         assert!(submitted.submitted_at().elapsed() < Duration::from_secs(1));
 
-        let request = engine_rx.try_recv().expect("engine request should be queued");
+        let request = engine_rx
+            .try_recv()
+            .expect("engine request should be queued");
         assert_eq!(request.servers.as_slice(), servers.as_slice());
         assert_eq!(request.qname, "example.com.");
         assert_eq!(request.qtype, RecordType::A);
@@ -3559,8 +3986,12 @@ mod tests {
         assert_eq!(first.sequence(), 1);
         assert_eq!(second.sequence(), 2);
 
-        let first_request = engine_rx.try_recv().expect("first request should be queued");
-        let second_request = engine_rx.try_recv().expect("second request should be queued");
+        let first_request = engine_rx
+            .try_recv()
+            .expect("first request should be queued");
+        let second_request = engine_rx
+            .try_recv()
+            .expect("second request should be queued");
         assert!(!first_request.edns_enabled);
         assert!(!second_request.edns_enabled);
 
@@ -3603,7 +4034,9 @@ mod tests {
         .expect("trait submit should queue");
 
         assert_eq!(handle.sequence(), 1);
-        let request = engine_rx.try_recv().expect("engine request should be queued");
+        let request = engine_rx
+            .try_recv()
+            .expect("engine request should be queued");
         assert_eq!(request.response_sequence, handle.sequence());
         assert!(request.edns_enabled);
 

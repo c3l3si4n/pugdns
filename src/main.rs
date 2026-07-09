@@ -15,67 +15,197 @@ use tracing_subscriber::EnvFilter;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TIME: &str = "unknown";
 const GIT_COMMIT: &str = "unknown";
+const HELP_TEMPLATE: &str =
+    "{name} {version}\n{about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}";
+const AFTER_HELP: &str = "Examples:\n  sudo pugdns --domains domains.txt --nameservers resolvers.txt\n  sudo pugdns --domain example.com --nameservers resolvers.txt\n  sudo pugdns --doctor --interface eth0 --domains domains.txt\n  sudo pugdns --domains domains.txt --summary json --quiet\n\nTip: start with --doctor if AF_XDP setup fails or no results are written.";
 
 #[derive(Debug, Parser)]
-#[command(name = "pugdns", version, about = "High-performance AF_XDP DNS scanner")]
+#[command(
+    name = "pugdns",
+    version,
+    about = "Fast DNS scanner with AF_XDP packet I/O",
+    long_about = "pugdns scans domains quickly using AF_XDP. Provide a domain list and resolver list, or run --doctor to check the host setup before scanning.",
+    help_template = HELP_TEMPLATE,
+    after_help = AFTER_HELP,
+    disable_help_subcommand = true,
+    next_line_help = false
+)]
 struct Cli {
-    #[arg(long)]
+    #[arg(
+        short = 'd',
+        long,
+        value_name = "FILE",
+        help_heading = "Input",
+        help = "Domain list, one name per line"
+    )]
     domains: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "FILE",
+        help_heading = "Input",
+        help = "Resolver list, one IPv4 address per line"
+    )]
     nameservers: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        short = 'c',
+        long,
+        value_name = "FILE",
+        help_heading = "Input",
+        help = "Load YAML or JSON configuration"
+    )]
     config: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        value_name = "NAME",
+        help_heading = "Input",
+        help = "Scan one domain instead of a file"
+    )]
     domain: Option<String>,
-    #[arg(long = "generate-config")]
+    #[arg(
+        long = "generate-config",
+        value_name = "FILE",
+        help_heading = "Setup",
+        help = "Write an example configuration file"
+    )]
     generate_config: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help_heading = "Setup",
+        help = "Check inputs, network, AF_XDP, and BPF setup without scanning"
+    )]
     doctor: bool,
-    #[arg(long = "show-effective-config")]
+    #[arg(long = "show-effective-config", hide = true)]
     show_effective_config: bool,
-    #[arg(long = "dry-run")]
+    #[arg(
+        long = "dry-run",
+        help_heading = "Setup",
+        help = "Validate setup without sending packets"
+    )]
     dry_run: bool,
-    #[arg(long)]
+    #[arg(
+        short = 'v',
+        long,
+        help_heading = "Output",
+        help = "Show detailed logs and debug counters"
+    )]
     verbose: bool,
-    #[arg(long)]
+    #[arg(
+        short = 'q',
+        long,
+        help_heading = "Output",
+        help = "Suppress progress, routine logs, and text summary"
+    )]
     quiet: bool,
-    #[arg(long = "loglevel")]
+    #[arg(long = "loglevel", value_name = "LEVEL", hide = true)]
     log_level: Option<String>,
-    #[arg(long = "stats-interval")]
+    #[arg(long = "stats-interval", value_name = "DURATION", hide = true)]
     stats_interval: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        value_name = "MODE",
+        help_heading = "Output",
+        help = "Progress display: auto, plain, or none"
+    )]
     progress: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        value_name = "MODE",
+        help_heading = "Output",
+        help = "Final summary: text, json, or none"
+    )]
     summary: Option<String>,
-    #[arg(long)]
+    #[arg(long, value_name = "WHEN", hide = true)]
     color: Option<String>,
-    #[arg(long = "interface")]
+    #[arg(
+        short = 'i',
+        long = "interface",
+        value_name = "NAME",
+        help_heading = "Network",
+        help = "Network interface; auto-detected when omitted"
+    )]
     nic: Option<String>,
-    #[arg(long = "queue")]
+    #[arg(long = "queue", value_name = "ID", hide = true)]
     queue_id: Option<u32>,
-    #[arg(long = "srcmac")]
+    #[arg(long = "srcmac", value_name = "MAC", hide = true)]
     src_mac: Option<String>,
-    #[arg(long = "dstmac")]
+    #[arg(long = "dstmac", value_name = "MAC", hide = true)]
     dst_mac: Option<String>,
-    #[arg(long = "srcip")]
+    #[arg(long = "srcip", value_name = "IP", hide = true)]
     src_ip: Option<String>,
-    #[arg(long = "xdp-mode")]
+    #[arg(
+        long = "xdp-mode",
+        value_name = "MODE",
+        help_heading = "Network",
+        help = "XDP attach mode: generic, driver, or auto"
+    )]
     xdp_mode: Option<String>,
-    #[arg(long = "resolve-mode")]
+    #[arg(
+        long = "resolve-mode",
+        value_name = "MODE",
+        help_heading = "Scan",
+        help = "Resolver mode: recursive or iterative"
+    )]
     resolve_mode: Option<String>,
-    #[arg(long = "retry-timeout", value_parser = parse_duration)]
+    #[arg(long = "retry-timeout", value_name = "DURATION", value_parser = parse_duration, help_heading = "Scan", help = "Retry timeout, such as 1s or 500ms")]
     retry_timeout: Option<std::time::Duration>,
-    #[arg(long = "retries")]
+    #[arg(long = "retries", value_name = "N", hide = true)]
     retries: Option<usize>,
-    #[arg(long = "max-retries")]
+    #[arg(
+        long = "max-retries",
+        value_name = "N",
+        help_heading = "Scan",
+        help = "Retries per domain"
+    )]
     max_retries: Option<usize>,
-    #[arg(long = "iterative-cname")]
+    #[arg(
+        long = "iterative-cname",
+        value_name = "MODE",
+        help_heading = "Scan",
+        help = "Iterative CNAME handling: stop or chase"
+    )]
     iterative_cname: Option<String>,
-    #[arg(long = "output")]
+    #[arg(
+        long = "warm-cache-file",
+        value_name = "FILE",
+        help_heading = "Scan",
+        help = "Persistent iterative resolver cache file"
+    )]
+    warm_cache_file: Option<String>,
+    #[arg(
+        long = "no-warm-cache",
+        help_heading = "Scan",
+        help = "Disable persistent iterative resolver cache"
+    )]
+    no_warm_cache: bool,
+    #[arg(
+        long = "blacklist-cidrs",
+        value_name = "FILE",
+        help_heading = "Scan",
+        help = "CIDR denylist for iterative authority IPs"
+    )]
+    blacklist_cidrs: Option<PathBuf>,
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "FILE",
+        help_heading = "Output",
+        help = "Result file; empty value disables output"
+    )]
     output_file: Option<String>,
-    #[arg(long = "output-mode")]
+    #[arg(
+        long = "output-mode",
+        value_name = "MODE",
+        help_heading = "Output",
+        help = "Result format: json or names"
+    )]
     output_mode: Option<String>,
-    #[arg(long = "metrics-file")]
+    #[arg(
+        long = "metrics-file",
+        value_name = "FILE",
+        help_heading = "Output",
+        help = "Write detailed metrics JSON to a file"
+    )]
     metrics_file: Option<String>,
 }
 
@@ -92,9 +222,8 @@ fn main() -> ExitCode {
 fn run() -> Result<u8> {
     let cli = Cli::parse_from(normalize_go_style_flags(std::env::args()));
     if let Some(path) = &cli.generate_config {
-        generate_example_config(path).with_context(|| {
-            format!("generating example config at {}", path.display())
-        })?;
+        generate_example_config(path)
+            .with_context(|| format!("generating example config at {}", path.display()))?;
         println!("Example configuration written to {}", path.display());
         return Ok(0);
     }
@@ -108,7 +237,9 @@ fn run() -> Result<u8> {
     apply_cli(&mut config, &cli)?;
     configure_logging(&config, cli.log_level.as_deref());
 
-    if config.nic.is_empty() && let Some(interface) = default_interface()? {
+    if config.nic.is_empty()
+        && let Some(interface) = default_interface()?
+    {
         config.nic = interface;
     }
     config.validate()?;
@@ -175,6 +306,51 @@ fn apply_environment(config: &mut Config) {
     {
         config.iterative_authority_cooldown_timeouts = parsed;
     }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_AUTH_TIMEOUT")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_auth_timeout = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_FANOUT")
+        && let Ok(parsed) = value.parse::<usize>()
+    {
+        config.iterative_authority_fanout = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_TLD_FANOUT")
+        && let Ok(parsed) = value.parse::<usize>()
+    {
+        config.iterative_tld_authority_fanout = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_DYNAMIC_AUTH_TIMEOUT")
+        && let Some(parsed) = parse_env_bool(&value)
+    {
+        config.iterative_dynamic_auth_timeout = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ADDR_COALESCE")
+        && let Some(parsed) = parse_env_bool(&value)
+    {
+        config.iterative_addr_coalesce = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ADDR_COALESCE_WAIT")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_addr_coalesce_wait = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_REFERRAL_IMMEDIATE_SERVERS")
+        && let Ok(parsed) = value.parse::<usize>()
+    {
+        config.iterative_referral_immediate_servers = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_AUTH_FANOUT")
+        && let Ok(parsed) = value.parse::<usize>()
+    {
+        config.iterative_auth_authority_fanout = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_HEDGE_DELAY")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_hedge_delay = parsed;
+    }
     if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ADDRESS_TIMEOUT_FALLBACK") {
         config.iterative_referral_address_timeout_fallback =
             matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on");
@@ -185,6 +361,12 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     if let Some(path) = &cli.nameservers {
         config.nameservers = read_items_from_file(path)
             .with_context(|| format!("reading nameservers {}", path.display()))?;
+    }
+    if let Some(path) = &cli.blacklist_cidrs {
+        config.authority_deny_ips.extend(
+            read_items_from_file(path)
+                .with_context(|| format!("reading CIDR blacklist {}", path.display()))?,
+        );
     }
     if let Some(value) = &cli.domain {
         config.domain = value.clone();
@@ -199,6 +381,7 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     assign_copy(&mut config.retry_timeout, cli.retry_timeout);
     assign_copy(&mut config.retries, cli.max_retries.or(cli.retries));
     assign_string(&mut config.iterative_cname, &cli.iterative_cname);
+    assign_string(&mut config.warm_cache_file, &cli.warm_cache_file);
     assign_string(&mut config.output_file, &cli.output_file);
     assign_string(&mut config.output_mode, &cli.output_mode);
     assign_string(&mut config.metrics_file, &cli.metrics_file);
@@ -212,7 +395,12 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     if cli.quiet {
         config.quiet = true;
         config.progress = "none".to_owned();
-        config.summary = "none".to_owned();
+        if cli.summary.is_none() {
+            config.summary = "none".to_owned();
+        }
+    }
+    if cli.no_warm_cache {
+        config.warm_cache_enabled = false;
     }
     if cli.dry_run {
         config.dry_run = true;
@@ -247,6 +435,14 @@ fn configure_logging(config: &Config, log_level: Option<&str>) {
 
 fn parse_duration(value: &str) -> std::result::Result<std::time::Duration, String> {
     humantime::parse_duration(value).map_err(|source| source.to_string())
+}
+
+fn parse_env_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" | "true" | "TRUE" | "yes" | "on" => Some(true),
+        "0" | "false" | "FALSE" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn normalize_go_style_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -303,6 +499,11 @@ mod tests {
             "iterative",
             "--iterative-cname",
             "chase",
+            "--warm-cache-file",
+            "cache.json",
+            "--no-warm-cache",
+            "--blacklist-cidrs",
+            "blacklist.txt",
             "--retry-timeout",
             "500ms",
             "--max-retries",
@@ -326,6 +527,9 @@ mod tests {
         assert_eq!(cli.nic, Some("eth0".to_owned()));
         assert_eq!(cli.resolve_mode, Some("iterative".to_owned()));
         assert_eq!(cli.iterative_cname, Some("chase".to_owned()));
+        assert_eq!(cli.warm_cache_file, Some("cache.json".to_owned()));
+        assert!(cli.no_warm_cache);
+        assert_eq!(cli.blacklist_cidrs, Some(PathBuf::from("blacklist.txt")));
         assert_eq!(cli.max_retries, Some(3));
         assert_eq!(cli.output_mode, Some("names".to_owned()));
         assert!(cli.quiet);

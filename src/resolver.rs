@@ -1,12 +1,12 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use dashmap::DashMap;
@@ -19,16 +19,15 @@ use serde::Serialize;
 use smallvec::SmallVec;
 use thiserror::Error;
 
-use crate::authority::{
-    AuthoritySelector, NameServer, authority_tie_offset, rotated_authority_rank,
-};
+use crate::authority::{NameServer, authority_tie_offset, rotated_authority_rank};
 use crate::config::Config;
 use crate::dnsmsg::{
-    JsonDnsRecord,
-    answer_a_ips_for_name, answer_ns_records, authority_ns_records, first_answer_cname_target,
-    has_answer_cname, has_answer_normalized, has_authority_ns, json_ns_records, normalize_dns_name,
+    JsonDnsRecord, answer_a_ips_for_name, answer_ns_records, authority_ns_records,
+    first_answer_cname_target, has_answer_cname, has_answer_normalized, has_authority_ns,
+    json_ns_records, normalize_dns_name,
 };
 use crate::report::NetworkCounters;
+use crate::warm_cache::{WarmAuthorityHealth, WarmCache, WarmNameServer, unix_seconds};
 
 const DEFAULT_ZONE_TTL: Duration = Duration::from_secs(600);
 const MAX_CNAME_CHAIN: usize = 16;
@@ -37,6 +36,8 @@ const DEFAULT_ADDR_BACKGROUND_WORKERS: usize = 4;
 const MAX_ADDR_BACKGROUND_WORKERS: usize = 16;
 const ADDR_BACKGROUND_WORKER_STACK_SIZE: usize = 256 * 1024;
 const MIN_DYNAMIC_AUTH_TIMEOUT: Duration = Duration::from_millis(50);
+const AUTHORITY_HEALTH_TTL: Duration = Duration::from_secs(900);
+const ALL_DEAD_PARENT_PROBE_SERVERS: usize = 2;
 
 thread_local! {
     static IN_BACKGROUND_ADDRESS_LOOKUP: Cell<bool> = const { Cell::new(false) };
@@ -172,6 +173,10 @@ pub struct IterativeSnapshot {
     pub authority_failures: u64,
     /// Server-health cache lookups that found a temporarily dead authority.
     pub authority_dead_hits: u64,
+    /// Candidate authorities skipped because they are still cooling down.
+    pub authority_dead_filtered: u64,
+    /// Zone cuts failed fast because every candidate authority was cooling down.
+    pub authority_dead_cut_failures: u64,
     /// Current server-health cache size.
     pub authority_score_size: usize,
     /// Consecutive authority timeouts needed before cooling down a server.
@@ -188,6 +193,8 @@ pub struct IterativeSnapshot {
     pub authority_retry_successes: u64,
     /// Queries that exhausted all authority batches without a response.
     pub authority_retry_exhausted: u64,
+    /// Per-domain authority sends skipped because that exact NS was already queried.
+    pub authority_duplicate_suppressed: u64,
     /// Current cut-cache size.
     pub cut_cache_size: usize,
     /// Current address-cache size.
@@ -276,6 +283,32 @@ pub struct IterativeSnapshot {
     pub xdp_client_send_wait_nanos: u64,
     /// Maximum nanoseconds blocked while submitting one AF_XDP engine request.
     pub xdp_client_send_wait_max_nanos: u64,
+    /// Fused iterative coordinator loop iterations.
+    pub fused_loop_iterations: u64,
+    /// Domains admitted by the fused iterative coordinator.
+    pub fused_domains_admitted: u64,
+    /// Evented continuations completed inline by the fused coordinator.
+    pub fused_blocking_resumes: u64,
+    /// Full blocking restarts performed inline by the fused coordinator.
+    pub fused_inline_restarts: u64,
+    /// Warm-cache entries loaded into resolver state.
+    pub warm_cache_loaded: u64,
+    /// Warm-cache entries written after the run.
+    pub warm_cache_written: u64,
+    /// Warm-cache load attempts skipped or failed.
+    pub warm_cache_skipped: u64,
+    /// Authority sends admitted by fused authority budgets.
+    pub authority_budget_admitted: u64,
+    /// Authority sends delayed by fused authority budgets.
+    pub authority_budget_delayed: u64,
+    /// Authority sends denied by fused authority budgets.
+    pub authority_budget_denied: u64,
+    /// Maximum per-IP in-flight count observed by fused budgets.
+    pub authority_budget_ip_in_flight_high_water: u32,
+    /// Maximum per-`/24` in-flight count observed by fused budgets.
+    pub authority_budget_prefix_in_flight_high_water: u32,
+    /// Maximum per-zone in-flight count observed by fused budgets.
+    pub authority_budget_zone_in_flight_high_water: u32,
 }
 
 /// DNS resolver errors.
@@ -687,6 +720,24 @@ impl EventedAuthorityRequest {
         self.query_type
     }
 
+    /// Return the zone cut whose authorities will receive this request.
+    ///
+    /// # Returns
+    ///
+    /// Normalized zone cut name used for authority accounting.
+    pub fn cut_name(&self) -> &str {
+        &self.target.cut_name
+    }
+
+    /// Return the authority server addresses selected for this request.
+    ///
+    /// # Returns
+    ///
+    /// Destination IPv4 authority addresses after fanout capping.
+    pub fn authority_servers(&self) -> &[Ipv4Addr] {
+        &self.target.servers
+    }
+
     /// Return the timeout selected for this authority batch.
     ///
     /// # Returns
@@ -808,6 +859,39 @@ pub enum EventedDomainAction {
 pub struct EventedDomainState {
     current_request: EventedAuthorityRequest,
     network: NetworkCounters,
+    submitted_authorities: SmallVec<[SubmittedAuthorityBatch; 8]>,
+}
+
+#[derive(Debug, Clone)]
+struct SubmittedAuthorityBatch {
+    cut_name: String,
+    query_name: String,
+    query_type: RecordType,
+    servers: ServerBatch,
+}
+
+impl SubmittedAuthorityBatch {
+    fn matches_request_server(&self, request: &EventedAuthorityRequest, server: Ipv4Addr) -> bool {
+        self.matches_server(
+            &request.target.cut_name,
+            &request.query_name,
+            request.query_type,
+            server,
+        )
+    }
+
+    fn matches_server(
+        &self,
+        cut_name: &str,
+        query_name: &str,
+        query_type: RecordType,
+        server: Ipv4Addr,
+    ) -> bool {
+        self.cut_name == cut_name
+            && self.query_name == query_name
+            && self.query_type == query_type
+            && self.servers.iter().any(|seen| *seen == server)
+    }
 }
 
 impl EventedDomainState {
@@ -834,6 +918,7 @@ impl EventedDomainState {
         Ok(Self {
             current_request: resolver.prepare_evented_authority_request(qname, qtype)?,
             network: NetworkCounters::default(),
+            submitted_authorities: SmallVec::new(),
         })
     }
 
@@ -853,6 +938,71 @@ impl EventedDomainState {
     /// Network counters accumulated so far.
     pub fn network(&self) -> NetworkCounters {
         self.network
+    }
+
+    pub(crate) fn prepare_current_request_for_submit(
+        &mut self,
+        resolver: &IterativeResolver,
+    ) -> Result<(), ResolveError> {
+        let suppressed = self.suppress_current_request_duplicates();
+        record_duplicate_suppression(resolver, suppressed);
+        if self.current_request.target.servers.is_empty() {
+            self.current_request = resolver.prepare_evented_retry_authority_request(
+                &self.current_request,
+                &self.submitted_authorities,
+            )?;
+        }
+        if self.current_request.target.servers.is_empty() {
+            return Err(ResolveError::Timeout);
+        }
+        Ok(())
+    }
+
+    /// Rebuild the pending authority request from the resolver's latest cut cache.
+    ///
+    /// # Arguments
+    ///
+    /// * `resolver` - Resolver containing the current delegation cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResolveError` if no usable authority request can be prepared.
+    pub(crate) fn refresh_current_request(
+        &mut self,
+        resolver: &IterativeResolver,
+    ) -> Result<(), ResolveError> {
+        self.current_request = resolver.prepare_evented_authority_request(
+            &self.current_request.current_name,
+            self.current_request.requested_type,
+        )?;
+        Ok(())
+    }
+
+    fn mark_current_request_submitted(&mut self) {
+        self.submitted_authorities.push(SubmittedAuthorityBatch {
+            cut_name: self.current_request.target.cut_name.clone(),
+            query_name: self.current_request.query_name.clone(),
+            query_type: self.current_request.query_type,
+            servers: self.current_request.target.servers.clone(),
+        });
+    }
+
+    pub(crate) fn restrict_current_request_servers(&mut self, servers: ServerBatch) {
+        self.current_request.target.servers = servers;
+    }
+
+    fn suppress_current_request_duplicates(&mut self) -> usize {
+        let before = self.current_request.target.servers.len();
+        let cut_name = self.current_request.target.cut_name.clone();
+        let query_name = self.current_request.query_name.clone();
+        let query_type = self.current_request.query_type;
+        self.current_request.target.servers.retain(|server| {
+            !self
+                .submitted_authorities
+                .iter()
+                .any(|batch| batch.matches_server(&cut_name, &query_name, query_type, *server))
+        });
+        before.saturating_sub(self.current_request.target.servers.len())
     }
 
     /// Apply one completed authority request to this domain state.
@@ -899,6 +1049,17 @@ pub enum EventedDomainSchedulerAction {
     Complete(ResolveOutcome),
     /// The domain was advanced and resubmitted with this new transport handle.
     Pending(EventedAuthorityHandle),
+    /// The domain requires resolver logic not yet moved to the evented path.
+    NeedsBlockingResolver(EventedBlockingContinuation),
+}
+
+/// Result of applying a completion without immediately resubmitting the next step.
+#[derive(Debug)]
+pub enum EventedDomainDeferredAction {
+    /// The domain has been resolved.
+    Complete(ResolveOutcome),
+    /// The domain advanced to another prepared authority request.
+    Ready(EventedDomainState),
     /// The domain requires resolver logic not yet moved to the evented path.
     NeedsBlockingResolver(EventedBlockingContinuation),
 }
@@ -960,20 +1121,24 @@ impl EventedDomainScheduler {
         &mut self,
         resolver: &IterativeResolver,
         client: &C,
-        state: EventedDomainState,
+        mut state: EventedDomainState,
     ) -> Result<EventedAuthorityHandle, ResolveError>
     where
         C: EventedDnsQueryClient + ?Sized,
     {
+        state.prepare_current_request_for_submit(resolver)?;
         let deadline = Instant::now() + state.current_request().timeout();
         let handle = resolver.submit_evented_authority_request(
             client,
             &mut self.authority,
             state.current_request().clone(),
         )?;
+        state.mark_current_request_submitted();
         let sequence = handle.sequence();
-        self.domains.insert(sequence, EventedDomainPending { state, deadline });
-        self.deadlines.push_back(EventedDomainDeadline { sequence, deadline });
+        self.domains
+            .insert(sequence, EventedDomainPending { state, deadline });
+        self.deadlines
+            .push_back(EventedDomainDeadline { sequence, deadline });
         Ok(handle)
     }
 
@@ -1019,12 +1184,55 @@ impl EventedDomainScheduler {
             EventedDomainAction::Complete(outcome) => {
                 Ok(EventedDomainSchedulerAction::Complete(outcome))
             }
-            EventedDomainAction::Continue => {
-                self.submit(resolver, client, state)
-                    .map(EventedDomainSchedulerAction::Pending)
-            }
+            EventedDomainAction::Continue => self
+                .submit(resolver, client, state)
+                .map(EventedDomainSchedulerAction::Pending),
             EventedDomainAction::NeedsBlockingResolver(outcome) => {
                 Ok(EventedDomainSchedulerAction::NeedsBlockingResolver(outcome))
+            }
+        })
+    }
+
+    /// Apply one evented completion and return any continued state unsent.
+    ///
+    /// # Arguments
+    ///
+    /// * `resolver` - Resolver used to account for and interpret the completion.
+    /// * `completion` - Transport completion drained from the evented client.
+    ///
+    /// # Returns
+    ///
+    /// `Some` when the completion matched a pending domain, otherwise `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ResolveError` if accounting or response interpretation fails.
+    pub fn complete_deferred(
+        &mut self,
+        resolver: &IterativeResolver,
+        completion: EventedQueryCompletion,
+    ) -> Option<Result<EventedDomainDeferredAction, ResolveError>> {
+        let sequence = completion.sequence;
+        let accounted = self
+            .authority
+            .complete(resolver, sequence, completion.result)?;
+        let pending = self.domains.remove(&sequence)?;
+        let outcome = match accounted {
+            Ok(outcome) => outcome,
+            Err(source) => return Some(Err(source)),
+        };
+        let mut state = pending.state;
+        let action = match state.complete_authority_request(resolver, outcome) {
+            Ok(action) => action,
+            Err(source) => return Some(Err(source)),
+        };
+        Some(match action {
+            EventedDomainAction::Complete(outcome) => {
+                Ok(EventedDomainDeferredAction::Complete(outcome))
+            }
+            EventedDomainAction::Continue => Ok(EventedDomainDeferredAction::Ready(state)),
+            EventedDomainAction::NeedsBlockingResolver(outcome) => {
+                Ok(EventedDomainDeferredAction::NeedsBlockingResolver(outcome))
             }
         })
     }
@@ -1045,25 +1253,17 @@ impl EventedDomainScheduler {
         resolver: &IterativeResolver,
         now: Instant,
     ) -> Option<(u64, Result<EventedDomainSchedulerAction, ResolveError>)> {
-        let expired = loop {
-            let deadline = self.deadlines.front().copied()?;
-            if deadline.deadline > now {
-                return None;
-            }
-            self.deadlines.pop_front();
-            let Some(pending) = self.domains.get(&deadline.sequence) else {
-                continue;
-            };
-            if pending.deadline == deadline.deadline {
-                break deadline;
-            }
+        let expired = self.pop_due_deadline(now)?;
+        let Some(accounted) =
+            self.authority
+                .complete(resolver, expired.sequence, Err(ResolveError::Timeout))
+        else {
+            self.domains.remove(&expired.sequence);
+            return Some((expired.sequence, Err(ResolveError::Timeout)));
         };
-        let accounted = self.authority.complete(
-            resolver,
-            expired.sequence,
-            Err(ResolveError::Timeout),
-        )?;
-        let pending = self.domains.remove(&expired.sequence)?;
+        let Some(pending) = self.domains.remove(&expired.sequence) else {
+            return Some((expired.sequence, Err(ResolveError::Timeout)));
+        };
         let outcome = match accounted {
             Ok(outcome) => outcome,
             Err(source) => return Some((expired.sequence, Err(source))),
@@ -1085,6 +1285,85 @@ impl EventedDomainScheduler {
                 }
             },
         ))
+    }
+
+    pub(crate) fn expire_due_deferred(
+        &mut self,
+        resolver: &IterativeResolver,
+        now: Instant,
+    ) -> Option<(u64, Result<EventedDomainDeferredAction, ResolveError>)> {
+        let expired = self.pop_due_deadline(now)?;
+        let accounted =
+            self.authority
+                .complete(resolver, expired.sequence, Err(ResolveError::Timeout));
+        let Some(pending) = self.domains.remove(&expired.sequence) else {
+            return Some((expired.sequence, Err(ResolveError::Timeout)));
+        };
+        let mut state = pending.state;
+        let outcome = match accounted {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(ResolveError::Timeout)) => {
+                return Some((
+                    expired.sequence,
+                    Ok(EventedDomainDeferredAction::Ready(state)),
+                ));
+            }
+            Some(Err(source)) => return Some((expired.sequence, Err(source))),
+            None => return Some((expired.sequence, Err(ResolveError::Timeout))),
+        };
+        let action = match state.complete_authority_request(resolver, outcome) {
+            Ok(action) => action,
+            Err(source) => return Some((expired.sequence, Err(source))),
+        };
+        Some((
+            expired.sequence,
+            match action {
+                EventedDomainAction::Complete(outcome) => {
+                    Ok(EventedDomainDeferredAction::Complete(outcome))
+                }
+                EventedDomainAction::Continue => Ok(EventedDomainDeferredAction::Ready(state)),
+                EventedDomainAction::NeedsBlockingResolver(outcome) => {
+                    Ok(EventedDomainDeferredAction::NeedsBlockingResolver(outcome))
+                }
+            },
+        ))
+    }
+
+    pub(crate) fn force_timeout_one(&mut self, resolver: &IterativeResolver) -> Option<u64> {
+        let sequence = self.domains.keys().next().copied()?;
+        let _ = self
+            .authority
+            .complete(resolver, sequence, Err(ResolveError::Timeout));
+        self.domains.remove(&sequence);
+        Some(sequence)
+    }
+
+    fn pop_due_deadline(&mut self, now: Instant) -> Option<EventedDomainDeadline> {
+        let mut index = 0usize;
+        while index < self.deadlines.len() {
+            let deadline = self.deadlines[index];
+            let Some(pending) = self.domains.get(&deadline.sequence) else {
+                self.deadlines.remove(index);
+                continue;
+            };
+            if pending.deadline != deadline.deadline {
+                self.deadlines.remove(index);
+                continue;
+            }
+            if deadline.deadline <= now {
+                return self.deadlines.remove(index);
+            }
+            index = index.saturating_add(1);
+        }
+        if self.deadlines.is_empty() {
+            let orphaned = self.domains.keys().next().copied()?;
+            self.domains.remove(&orphaned);
+            return Some(EventedDomainDeadline {
+                sequence: orphaned,
+                deadline: now,
+            });
+        }
+        None
     }
 
     /// Return the number of pending evented domains.
@@ -1138,11 +1417,7 @@ impl EventedAuthorityTracker {
     /// # Returns
     ///
     /// `true` when inserted, or `false` if the sequence is already pending.
-    pub fn insert(
-        &mut self,
-        resolver: &IterativeResolver,
-        batch: EventedAuthorityBatch,
-    ) -> bool {
+    pub fn insert(&mut self, resolver: &IterativeResolver, batch: EventedAuthorityBatch) -> bool {
         let sequence = batch.sequence();
         if self.pending.contains_key(&sequence) {
             return false;
@@ -1199,6 +1474,33 @@ struct ZoneCut {
     score_hash: u64,
     servers: Arc<Vec<NameServer>>,
     expires: Instant,
+    hits: Arc<AtomicU64>,
+}
+
+impl ZoneCut {
+    fn new(
+        name: String,
+        score_hash: u64,
+        servers: Arc<Vec<NameServer>>,
+        expires: Instant,
+        priority: u64,
+    ) -> Self {
+        Self {
+            name,
+            score_hash,
+            servers,
+            expires,
+            hits: Arc::new(AtomicU64::new(priority)),
+        }
+    }
+
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn priority(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1261,8 +1563,8 @@ struct Referral {
 pub struct IterativeResolver {
     max_depth: usize,
     cname_chase: bool,
-    qname_minimize: bool,
     authority_fanout: usize,
+    tld_authority_fanout: usize,
     auth_authority_fanout: usize,
     authority_timeout: Duration,
     auth_authority_timeout: Duration,
@@ -1292,7 +1594,9 @@ pub struct IterativeResolver {
     background_addr_stopping: AtomicBool,
     server_scores: FastDashMap<Ipv4Addr, ServerScore>,
     zone_rtt_enabled: bool,
+    root_score_hash: u64,
     zone_server_scores: FastDashMap<ZoneAuthorityKey, ServerScore>,
+    zone_score_names: FastDashMap<u64, String>,
     client: Arc<dyn DnsQueryClient>,
     stats: IterativeStats,
 }
@@ -1351,12 +1655,15 @@ struct IterativeStats {
     authority_timeouts: AtomicU64,
     authority_failures: AtomicU64,
     authority_dead_hits: AtomicU64,
+    authority_dead_filtered: AtomicU64,
+    authority_dead_cut_failures: AtomicU64,
     dynamic_auth_timeout_batches: AtomicU64,
     dynamic_auth_timeout_saved_nanos: AtomicU64,
     authority_retry_batches: AtomicU64,
     authority_retry_servers: AtomicU64,
     authority_retry_successes: AtomicU64,
     authority_retry_exhausted: AtomicU64,
+    authority_duplicate_suppressed: AtomicU64,
 }
 
 impl IterativeResolver {
@@ -1371,11 +1678,12 @@ impl IterativeResolver {
     ///
     /// Resolver with root hints loaded.
     pub fn with_client(config: &Config, client: Arc<dyn DnsQueryClient>) -> Self {
+        let root_score_hash = zone_score_hash(".");
         let resolver = Self {
             max_depth: config.iterative_max_depth,
             cname_chase: config.iterative_cname == "chase",
-            qname_minimize: config.iterative_qname_minimize,
             authority_fanout: config.iterative_authority_fanout,
+            tld_authority_fanout: effective_tld_authority_fanout(config),
             auth_authority_fanout: effective_auth_authority_fanout(config),
             authority_timeout: config.iterative_timeout,
             auth_authority_timeout: effective_auth_authority_timeout(config),
@@ -1396,9 +1704,7 @@ impl IterativeResolver {
                 .iterative_referral_address_timeout_fallback,
             referral_empty_fallback_enabled: referral_empty_fallback_enabled(),
             unknown_authority_score: config.iterative_unknown_authority_score,
-            authority_cooldown_timeouts: config
-                .iterative_authority_cooldown_timeouts
-                .max(1),
+            authority_cooldown_timeouts: config.iterative_authority_cooldown_timeouts.max(1),
             addr_background_enabled: address_background_enabled(),
             cut_cache: fast_dashmap(),
             discovered_ns: fast_dashmap(),
@@ -1412,10 +1718,15 @@ impl IterativeResolver {
             background_addr_stopping: AtomicBool::new(false),
             server_scores: fast_dashmap(),
             zone_rtt_enabled: config.iterative_zone_rtt,
+            root_score_hash,
             zone_server_scores: fast_dashmap(),
+            zone_score_names: fast_dashmap(),
             client,
             stats: IterativeStats::default(),
         };
+        resolver
+            .zone_score_names
+            .insert(root_score_hash, ".".to_owned());
         resolver
             .cut_cache
             .insert(".".to_owned(), root_zone_cut(DEFAULT_ZONE_TTL));
@@ -1438,7 +1749,8 @@ impl IterativeResolver {
         if tx_slot.is_some() {
             return;
         }
-        self.background_addr_stopping.store(false, Ordering::Relaxed);
+        self.background_addr_stopping
+            .store(false, Ordering::Relaxed);
         let (sender, receiver) = bounded(ADDR_BACKGROUND_QUEUE_CAPACITY);
         *tx_slot = Some(sender);
         drop(tx_slot);
@@ -1612,8 +1924,7 @@ impl IterativeResolver {
         let fanout_groups = self.stats.fanout_groups.load(Ordering::Relaxed);
         let fanout_servers = self.stats.fanout_servers.load(Ordering::Relaxed);
         let addr_early_returns = self.stats.addr_early_returns.load(Ordering::Relaxed);
-        let addr_immediate_servers =
-            self.stats.addr_immediate_servers.load(Ordering::Relaxed);
+        let addr_immediate_servers = self.stats.addr_immediate_servers.load(Ordering::Relaxed);
         IterativeSnapshot {
             queries: self.stats.queries.load(Ordering::Relaxed),
             responses: self.stats.responses.load(Ordering::Relaxed),
@@ -1665,10 +1976,7 @@ impl IterativeResolver {
                 .stats
                 .referral_address_timeout_fallbacks
                 .load(Ordering::Relaxed),
-            referral_empty_fallbacks: self
-                .stats
-                .referral_empty_fallbacks
-                .load(Ordering::Relaxed),
+            referral_empty_fallbacks: self.stats.referral_empty_fallbacks.load(Ordering::Relaxed),
             empty_referrals: self.stats.empty_referrals.load(Ordering::Relaxed),
             truncated: self.stats.truncated.load(Ordering::Relaxed),
             cname_stops: self.stats.cname_stops.load(Ordering::Relaxed),
@@ -1692,6 +2000,11 @@ impl IterativeResolver {
             authority_timeouts: self.stats.authority_timeouts.load(Ordering::Relaxed),
             authority_failures: self.stats.authority_failures.load(Ordering::Relaxed),
             authority_dead_hits: self.stats.authority_dead_hits.load(Ordering::Relaxed),
+            authority_dead_filtered: self.stats.authority_dead_filtered.load(Ordering::Relaxed),
+            authority_dead_cut_failures: self
+                .stats
+                .authority_dead_cut_failures
+                .load(Ordering::Relaxed),
             authority_score_size: self.server_scores.len(),
             authority_cooldown_timeouts: self.authority_cooldown_timeouts,
             dynamic_auth_timeout_batches: self
@@ -1706,6 +2019,10 @@ impl IterativeResolver {
             authority_retry_servers: self.stats.authority_retry_servers.load(Ordering::Relaxed),
             authority_retry_successes: self.stats.authority_retry_successes.load(Ordering::Relaxed),
             authority_retry_exhausted: self.stats.authority_retry_exhausted.load(Ordering::Relaxed),
+            authority_duplicate_suppressed: self
+                .stats
+                .authority_duplicate_suppressed
+                .load(Ordering::Relaxed),
             cut_cache_size: self.cut_cache.len(),
             addr_cache_size: self.addr_cache.len(),
             xdp_ring_records: 0,
@@ -1750,6 +2067,19 @@ impl IterativeResolver {
             xdp_client_spin_max_nanos: 0,
             xdp_client_send_wait_nanos: 0,
             xdp_client_send_wait_max_nanos: 0,
+            fused_loop_iterations: 0,
+            fused_domains_admitted: 0,
+            fused_blocking_resumes: 0,
+            fused_inline_restarts: 0,
+            warm_cache_loaded: 0,
+            warm_cache_written: 0,
+            warm_cache_skipped: 0,
+            authority_budget_admitted: 0,
+            authority_budget_delayed: 0,
+            authority_budget_denied: 0,
+            authority_budget_ip_in_flight_high_water: 0,
+            authority_budget_prefix_in_flight_high_water: 0,
+            authority_budget_zone_in_flight_high_water: 0,
         }
     }
 
@@ -1770,6 +2100,156 @@ impl IterativeResolver {
                 .then_with(|| left.data.cmp(&right.data))
         });
         records
+    }
+
+    /// Load unexpired zone cuts and nameserver addresses from a warm cache.
+    ///
+    /// # Arguments
+    ///
+    /// * `cache` - Warm cache parsed from disk.
+    /// * `now` - Current wall-clock time for expiration conversion.
+    ///
+    /// # Returns
+    ///
+    /// Number of cache entries loaded into resolver-owned state.
+    pub(crate) fn load_warm_cache(&self, cache: &WarmCache, now: SystemTime) -> usize {
+        let now_unix = unix_seconds(now);
+        let now_instant = Instant::now();
+        let mut loaded = 0usize;
+        for cut in cache.zone_cuts(now) {
+            if cut.zone == "." || cut.servers.is_empty() {
+                continue;
+            }
+            let servers = cut
+                .servers
+                .iter()
+                .map(|server| NameServer::new(server.name.clone(), server.ip.octets()))
+                .collect::<Vec<_>>();
+            if servers.is_empty() {
+                continue;
+            }
+            let ttl = Duration::from_secs(cut.expires_at_unix.saturating_sub(now_unix));
+            let score_hash = self.remember_zone_score_name(&cut.zone);
+            self.cut_cache.insert(
+                cut.zone.clone(),
+                ZoneCut::new(
+                    cut.zone.clone(),
+                    score_hash,
+                    Arc::new(servers),
+                    now_instant + ttl,
+                    cut.priority,
+                ),
+            );
+            loaded = loaded.saturating_add(1);
+        }
+
+        let mut grouped = HashMap::<String, AddressSet, ahash::RandomState>::with_hasher(
+            ahash::RandomState::new(),
+        );
+        for address in cache.ns_address_entries(now) {
+            let ttl = Duration::from_secs(address.expires_at_unix.saturating_sub(now_unix));
+            let entry = grouped
+                .entry(address.name.clone())
+                .or_insert_with(|| AddressSet {
+                    addrs: AddressBatch::new(),
+                    expires: now_instant + ttl,
+                });
+            if !entry.addrs.contains(&address.ip) {
+                entry.addrs.push(address.ip);
+            }
+            entry.expires = entry.expires.max(now_instant + ttl);
+        }
+        for (name, addresses) in grouped {
+            self.addr_cache.insert(name, addresses);
+            loaded = loaded.saturating_add(1);
+        }
+        for health in cache.authority_health_entries(now) {
+            let score = server_score_from_warm_health(health, now_unix, now_instant);
+            if health.zone == "." {
+                self.server_scores.insert(health.ip, score);
+            } else {
+                let zone = normalize_dns_name(&health.zone);
+                let key = ZoneAuthorityKey::new(self.remember_zone_score_name(&zone), health.ip);
+                self.zone_server_scores.insert(key, score);
+            }
+            loaded = loaded.saturating_add(1);
+        }
+        loaded
+    }
+
+    /// Export resolver metadata that is safe to persist across runs.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - Current wall-clock time used to convert monotonic TTLs.
+    ///
+    /// # Returns
+    ///
+    /// Warm cache containing zone cuts, nameserver addresses, and authority health.
+    pub(crate) fn export_warm_cache(&self, now: SystemTime) -> WarmCache {
+        let now_instant = Instant::now();
+        let mut cache = WarmCache::default();
+        for entry in &self.cut_cache {
+            let cut = entry.value();
+            if cut.name == "." {
+                continue;
+            }
+            let ttl = cut
+                .expires
+                .checked_duration_since(now_instant)
+                .unwrap_or(Duration::ZERO);
+            if ttl == Duration::ZERO {
+                continue;
+            }
+            let servers = cut
+                .servers
+                .iter()
+                .map(|server| WarmNameServer::new(server.name(), Ipv4Addr::from(server.ip())))
+                .collect::<Vec<_>>();
+            if !servers.is_empty() {
+                cache.push_unique_zone_cut(cut.name.clone(), servers, cut.priority(), now + ttl);
+            }
+        }
+        for entry in &self.addr_cache {
+            let ttl = entry
+                .expires
+                .checked_duration_since(now_instant)
+                .unwrap_or(Duration::ZERO);
+            if ttl == Duration::ZERO {
+                continue;
+            }
+            for ip in &entry.addrs {
+                cache.push_unique_ns_address(entry.key().clone(), *ip, now + ttl);
+            }
+        }
+        for entry in &self.server_scores {
+            if self.zone_rtt_enabled && !is_root_hint_ip(*entry.key()) {
+                continue;
+            }
+            if let Some(health) =
+                warm_health_from_score(".", *entry.key(), entry.value(), now, now_instant)
+            {
+                cache.push_unique_authority_health(health);
+            }
+        }
+        for entry in &self.zone_server_scores {
+            let Some(zone) = self.zone_score_names.get(&entry.key().zone_hash) else {
+                continue;
+            };
+            if zone.as_str() == "." {
+                continue;
+            }
+            if let Some(health) = warm_health_from_score(
+                zone.as_str(),
+                entry.key().ip,
+                entry.value(),
+                now,
+                now_instant,
+            ) {
+                cache.push_unique_authority_health(health);
+            }
+        }
+        cache
     }
 
     fn resolve_inner<S>(
@@ -1909,15 +2389,16 @@ impl IterativeResolver {
                     )
                 };
             if query_name != qname && is_positive_minimized_response(&message, &query_name) {
-                let score_hash = zone_score_hash(&query_name);
+                let score_hash = self.remember_zone_score_name(&query_name);
                 self.cut_cache.insert(
                     query_name.clone(),
-                    ZoneCut {
-                        name: query_name,
+                    ZoneCut::new(
+                        query_name,
                         score_hash,
-                        servers: cut_servers,
-                        expires: Instant::now() + DEFAULT_ZONE_TTL,
-                    },
+                        cut_servers,
+                        Instant::now() + DEFAULT_ZONE_TTL,
+                        1,
+                    ),
                 );
                 continue;
             }
@@ -2003,6 +2484,7 @@ impl IterativeResolver {
             if let Some(cut) = self.cut_cache.get(candidate) {
                 if cut.expires > now {
                     self.stats.cut_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    cut.record_hit();
                     best = Some(cut.clone());
                     return false;
                 }
@@ -2055,7 +2537,9 @@ impl IterativeResolver {
                 return (None, false);
             }
         }
-        self.stats.cut_cache_coalesced.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .cut_cache_coalesced
+            .fetch_add(1, Ordering::Relaxed);
         (None, true)
     }
 
@@ -2116,12 +2600,35 @@ impl IterativeResolver {
         }
         let server_count = cut.servers.len();
         let now = Instant::now();
+        let cut_kind = query_zone_kind(&cut.name);
+        let dead_count = cut
+            .servers
+            .iter()
+            .filter(|server| {
+                self.authority_dead_until(cut.score_hash, Ipv4Addr::from(server.ip()), now)
+                    .is_some()
+            })
+            .count();
+        if dead_count > 0 {
+            self.stats
+                .authority_dead_filtered
+                .fetch_add(dead_count as u64, Ordering::Relaxed);
+            if dead_count == server_count {
+                if cut_kind == QueryZoneKind::Auth {
+                    self.stats
+                        .authority_dead_cut_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(ResolveError::Timeout);
+                }
+                return Ok(self.rotated_parent_probe_server_ips(cut, qname));
+            }
+        }
         let batch_size = self.authority_batch_size_for_cut(&cut.name, server_count);
         if batch_size < server_count {
-            return Ok(self.bounded_ordered_server_ips(cut, qname, batch_size, now));
+            return Ok(self.bounded_ordered_server_ips(cut, qname, batch_size, now, true));
         }
 
-        Ok(self.fully_scored_server_ips(cut, qname, server_count, now))
+        Ok(self.fully_scored_server_ips(cut, qname, server_count, now, true))
     }
 
     fn fully_scored_server_ips(
@@ -2130,11 +2637,15 @@ impl IterativeResolver {
         qname: &str,
         server_count: usize,
         now: Instant,
+        filter_dead: bool,
     ) -> OrderedServerBatch {
         let tie_offset = authority_tie_offset(qname, server_count);
         let mut scored = ScoredServerBatch::with_capacity(server_count);
         for (index, server) in cut.servers.iter().enumerate() {
             let ip = Ipv4Addr::from(server.ip());
+            if filter_dead && self.authority_dead_until(cut.score_hash, ip, now).is_some() {
+                continue;
+            }
             scored.push(ScoredServerIp {
                 ip,
                 score: self.authority_score(cut.score_hash, ip, now),
@@ -2161,21 +2672,33 @@ impl IterativeResolver {
         qname: &str,
         batch_size: usize,
         now: Instant,
+        filter_dead: bool,
     ) -> OrderedServerBatch {
         let servers = cut.servers.as_slice();
-        let mut selector = AuthoritySelector::new();
-        let mut selected = SmallVec::<[&NameServer; 16]>::new();
-        selector.select_small(
-            servers,
-            batch_size,
-            qname,
-            |server| self.authority_score(cut.score_hash, Ipv4Addr::from(server.ip()), now),
-            &mut selected,
-        );
-
-        let mut ips = OrderedServerBatch::with_capacity(servers.len());
-        ips.extend(selected.iter().map(|server| Ipv4Addr::from(server.ip())));
         let tie_offset = authority_tie_offset(qname, servers.len());
+        let mut scored = ScoredServerBatch::with_capacity(servers.len());
+        for (index, server) in servers.iter().enumerate() {
+            let ip = Ipv4Addr::from(server.ip());
+            if filter_dead && self.authority_dead_until(cut.score_hash, ip, now).is_some() {
+                continue;
+            }
+            scored.push(ScoredServerIp {
+                ip,
+                score: self.authority_score(cut.score_hash, ip, now),
+                rank: rotated_authority_rank(index, tie_offset, servers.len()),
+            });
+        }
+        scored.sort_unstable_by(|left, right| {
+            if left.score > right.score {
+                std::cmp::Ordering::Less
+            } else if left.score < right.score {
+                std::cmp::Ordering::Greater
+            } else {
+                left.rank.cmp(&right.rank)
+            }
+        });
+        let mut ips = OrderedServerBatch::with_capacity(servers.len());
+        ips.extend(scored.iter().take(batch_size).map(|server| server.ip));
         for rank in 0..servers.len() {
             let index = if tie_offset == 0 {
                 rank
@@ -2183,9 +2706,24 @@ impl IterativeResolver {
                 (rank + tie_offset) % servers.len()
             };
             let ip = Ipv4Addr::from(servers[index].ip());
+            if filter_dead && self.authority_dead_until(cut.score_hash, ip, now).is_some() {
+                continue;
+            }
             if !ips.iter().any(|selected_ip| *selected_ip == ip) {
                 ips.push(ip);
             }
+        }
+        ips
+    }
+
+    fn rotated_parent_probe_server_ips(&self, cut: &ZoneCut, qname: &str) -> OrderedServerBatch {
+        let server_count = cut.servers.len();
+        let probe_count = ALL_DEAD_PARENT_PROBE_SERVERS.min(server_count);
+        let tie_offset = authority_tie_offset(qname, server_count);
+        let mut ips = OrderedServerBatch::with_capacity(probe_count);
+        for offset in 0..probe_count {
+            let index = (tie_offset + offset) % server_count;
+            ips.push(Ipv4Addr::from(cut.servers[index].ip()));
         }
         ips
     }
@@ -2206,22 +2744,20 @@ impl IterativeResolver {
             let timeout = self.timeout_for_batch(cut_score_hash, cut_name, batch);
             self.observe_fanout(batch.len() as u64);
             if offset > 0 {
-                self.stats.authority_retry_batches.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .authority_retry_batches
+                    .fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .authority_retry_servers
                     .fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
-            match self.query_authority_batch(
-                cut_name,
-                cut_score_hash,
-                qname,
-                qtype,
-                batch,
-                timeout,
-            ) {
+            match self.query_authority_batch(cut_name, cut_score_hash, qname, qtype, batch, timeout)
+            {
                 Ok(outcome) => {
                     if offset > 0 {
-                        self.stats.authority_retry_successes.fetch_add(1, Ordering::Relaxed);
+                        self.stats
+                            .authority_retry_successes
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     return Ok(outcome);
                 }
@@ -2276,7 +2812,9 @@ impl IterativeResolver {
                         }
                     }
                     if offset > 0 {
-                        self.stats.authority_retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                        self.stats
+                            .authority_retry_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     return Err(ResolveError::Timeout);
                 }
@@ -2324,6 +2862,51 @@ impl IterativeResolver {
             query_type,
             timeout,
             true,
+        ))
+    }
+
+    fn prepare_evented_retry_authority_request(
+        &self,
+        previous: &EventedAuthorityRequest,
+        submitted: &[SubmittedAuthorityBatch],
+    ) -> Result<EventedAuthorityRequest, ResolveError> {
+        let cut = ZoneCut::new(
+            previous.target.cut_name.clone(),
+            previous.target.cut_score_hash,
+            previous.cut_servers.clone(),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            0,
+        );
+        let ordered = self.ordered_server_ips(&cut, &previous.current_name)?;
+        let mut remaining = ServerBatch::new();
+        for ip in ordered {
+            if submitted
+                .iter()
+                .any(|batch| batch.matches_request_server(previous, ip))
+            {
+                continue;
+            }
+            remaining.push(ip);
+        }
+        if remaining.is_empty() {
+            return Err(ResolveError::Timeout);
+        }
+        let batch_size = self.authority_batch_size_for_cut(&cut.name, remaining.len());
+        let batch_end = batch_size.min(remaining.len());
+        let batch = ServerBatch::from_slice(&remaining[..batch_end]);
+        let timeout = self.timeout_for_batch(cut.score_hash, &cut.name, &batch);
+        let (query_name, query_type) =
+            self.query_for_cut(&previous.current_name, previous.requested_type, &cut.name);
+
+        Ok(EventedAuthorityRequest::new(
+            AuthorityBatchTarget::new(&cut.name, cut.score_hash, batch),
+            cut.servers,
+            previous.current_name.clone(),
+            previous.requested_type,
+            query_name,
+            query_type,
+            timeout,
+            previous.edns_enabled,
         ))
     }
 
@@ -2414,20 +2997,19 @@ impl IterativeResolver {
         if request.query_name != request.current_name
             && is_positive_minimized_response(&message, &request.query_name)
         {
-            let score_hash = zone_score_hash(&request.query_name);
+            let score_hash = self.remember_zone_score_name(&request.query_name);
             self.cut_cache.insert(
                 request.query_name.clone(),
-                ZoneCut {
-                    name: request.query_name,
+                ZoneCut::new(
+                    request.query_name,
                     score_hash,
-                    servers: request.cut_servers,
-                    expires: Instant::now() + DEFAULT_ZONE_TTL,
-                },
+                    request.cut_servers,
+                    Instant::now() + DEFAULT_ZONE_TTL,
+                    1,
+                ),
             );
-            let next_request = self.prepare_evented_authority_request(
-                &request.current_name,
-                request.requested_type,
-            )?;
+            let next_request = self
+                .prepare_evented_authority_request(&request.current_name, request.requested_type)?;
             return Ok(EventedAuthorityAction::Continue(
                 EventedAuthorityContinuation::new(next_request, outcome.network),
             ));
@@ -2450,10 +3032,8 @@ impl IterativeResolver {
         ) {
             self.classify_response(&message, has_requested_answer);
             self.cut_cache.insert(referral.name.clone(), referral);
-            let next_request = self.prepare_evented_authority_request(
-                &request.current_name,
-                request.requested_type,
-            )?;
+            let next_request = self
+                .prepare_evented_authority_request(&request.current_name, request.requested_type)?;
             return Ok(EventedAuthorityAction::Continue(
                 EventedAuthorityContinuation::new(next_request, outcome.network),
             ));
@@ -2519,24 +3099,23 @@ impl IterativeResolver {
             .glue_misses
             .fetch_add(glue_misses, Ordering::Relaxed);
         let zone = referral.zone;
-        Some(ZoneCut {
-            score_hash: zone_score_hash(&zone),
-            name: zone,
-            servers: Arc::new(servers),
-            expires: Instant::now() + DEFAULT_ZONE_TTL,
-        })
+        let score_hash = self.remember_zone_score_name(&zone);
+        Some(ZoneCut::new(
+            zone,
+            score_hash,
+            Arc::new(servers),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            1,
+        ))
     }
 
-    fn query_for_cut(&self, qname: &str, qtype: RecordType, cut_name: &str) -> (String, RecordType) {
-        if !self.qname_minimize || cut_name == "." {
-            return (qname.to_owned(), qtype);
-        }
-        let minimized = minimize_qname(qname, cut_name);
-        if minimized == qname {
-            (qname.to_owned(), qtype)
-        } else {
-            (minimized, RecordType::NS)
-        }
+    fn query_for_cut(
+        &self,
+        qname: &str,
+        qtype: RecordType,
+        _cut_name: &str,
+    ) -> (String, RecordType) {
+        (qname.to_owned(), qtype)
     }
 
     fn query_authority_batch(
@@ -2589,30 +3168,25 @@ impl IterativeResolver {
         timeout: Duration,
         edns_enabled: bool,
     ) -> Result<ResolveOutcome, ResolveError> {
-        let target = AuthorityBatchTarget::new(
-            cut_name,
-            cut_score_hash,
-            ServerBatch::from_slice(servers),
-        );
+        let target =
+            AuthorityBatchTarget::new(cut_name, cut_score_hash, ServerBatch::from_slice(servers));
         self.observe_authority_batch_submit(&target);
         let result = if edns_enabled {
-            self.client
-                .query_many_normalized_owned_with_timeout(
-                    target.servers.clone(),
-                    qname,
-                    qtype,
-                    false,
-                    timeout,
-                )
+            self.client.query_many_normalized_owned_with_timeout(
+                target.servers.clone(),
+                qname,
+                qtype,
+                false,
+                timeout,
+            )
         } else {
-            self.client
-                .query_many_normalized_owned_plain_with_timeout(
-                    target.servers.clone(),
-                    qname,
-                    qtype,
-                    false,
-                    timeout,
-                )
+            self.client.query_many_normalized_owned_plain_with_timeout(
+                target.servers.clone(),
+                qname,
+                qtype,
+                false,
+                timeout,
+            )
         };
         self.complete_authority_batch_target(&target, result)
     }
@@ -2781,12 +3355,14 @@ impl IterativeResolver {
                 visited,
                 &servers,
             );
-            return Ok(Some(ZoneCut {
-                score_hash: zone_score_hash(&zone),
-                name: zone,
-                servers: Arc::new(servers),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            }));
+            let score_hash = self.remember_zone_score_name(&zone);
+            return Ok(Some(ZoneCut::new(
+                zone,
+                score_hash,
+                Arc::new(servers),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                1,
+            )));
         }
 
         let mut misses = Vec::new();
@@ -2844,12 +3420,14 @@ impl IterativeResolver {
             visited,
             &servers,
         );
-        Ok(Some(ZoneCut {
-            score_hash: zone_score_hash(&zone),
-            name: zone,
-            servers: Arc::new(servers),
-            expires: Instant::now() + DEFAULT_ZONE_TTL,
-        }))
+        let score_hash = self.remember_zone_score_name(&zone);
+        Ok(Some(ZoneCut::new(
+            zone,
+            score_hash,
+            Arc::new(servers),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            1,
+        )))
     }
 
     fn resolve_authority_addresses<S>(
@@ -2887,7 +3465,8 @@ impl IterativeResolver {
         let _addr_lookup_guard = addr_lookup_guard;
 
         self.stats.addr_cache_misses.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.resolve_inner_normalized(&ns_name, RecordType::A, depth_left, visited)?;
+        let outcome =
+            self.resolve_inner_normalized(&ns_name, RecordType::A, depth_left, visited)?;
         let addrs: AddressBatch = answer_a_ips_for_name(&outcome.message, &ns_name).collect();
         if !addrs.is_empty() {
             self.addr_cache.insert(
@@ -2942,15 +3521,26 @@ impl IterativeResolver {
 
     fn observe_timeout_zone(&self, cut_name: &str) {
         match query_zone_kind(cut_name) {
-            QueryZoneKind::Root => self.stats.root_query_timeouts.fetch_add(1, Ordering::Relaxed),
-            QueryZoneKind::Tld => self.stats.tld_query_timeouts.fetch_add(1, Ordering::Relaxed),
-            QueryZoneKind::Auth => self.stats.auth_query_timeouts.fetch_add(1, Ordering::Relaxed),
+            QueryZoneKind::Root => self
+                .stats
+                .root_query_timeouts
+                .fetch_add(1, Ordering::Relaxed),
+            QueryZoneKind::Tld => self
+                .stats
+                .tld_query_timeouts
+                .fetch_add(1, Ordering::Relaxed),
+            QueryZoneKind::Auth => self
+                .stats
+                .auth_query_timeouts
+                .fetch_add(1, Ordering::Relaxed),
         };
     }
 
     fn observe_fanout(&self, fanout: u64) {
         self.stats.fanout_groups.fetch_add(1, Ordering::Relaxed);
-        self.stats.fanout_servers.fetch_add(fanout, Ordering::Relaxed);
+        self.stats
+            .fanout_servers
+            .fetch_add(fanout, Ordering::Relaxed);
         loop {
             let current = self.stats.fanout_max.load(Ordering::Relaxed);
             if fanout <= current
@@ -2966,7 +3556,9 @@ impl IterativeResolver {
     }
 
     fn record_address_early_return(&self, server_count: usize, skipped_lookups: u64) {
-        self.stats.addr_early_returns.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .addr_early_returns
+            .fetch_add(1, Ordering::Relaxed);
         self.stats
             .addr_immediate_servers
             .fetch_add(server_count as u64, Ordering::Relaxed);
@@ -2982,8 +3574,7 @@ impl IterativeResolver {
         depth_left: usize,
         visited: &HashSet<String, S>,
         initial_servers: &[NameServer],
-    )
-    where
+    ) where
         S: BuildHasher,
     {
         if !self.addr_background_enabled || names.is_empty() || in_background_address_lookup() {
@@ -3049,15 +3640,16 @@ impl IterativeResolver {
                 return;
             }
             let mut visited = job.base_visited.clone();
-            let addrs = match self.resolve_authority_addresses(&ns_name, job.depth_left, &mut visited) {
-                Ok(addrs) => addrs,
-                Err(_) => {
-                    self.stats
-                        .addr_lookup_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-            };
+            let addrs =
+                match self.resolve_authority_addresses(&ns_name, job.depth_left, &mut visited) {
+                    Ok(addrs) => addrs,
+                    Err(_) => {
+                        self.stats
+                            .addr_lookup_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                };
             for ip in addrs {
                 merged.push(NameServer::new(ns_name.clone(), ip.octets()));
             }
@@ -3067,15 +3659,16 @@ impl IterativeResolver {
             return;
         }
         let added = merged.len() - initial_count;
-        let score_hash = zone_score_hash(&job.zone);
+        let score_hash = self.remember_zone_score_name(&job.zone);
         self.cut_cache.insert(
             job.zone.clone(),
-            ZoneCut {
-                name: job.zone,
+            ZoneCut::new(
+                job.zone,
                 score_hash,
-                servers: Arc::new(merged),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
+                Arc::new(merged),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                1,
+            ),
         );
         self.stats
             .addr_background_servers
@@ -3098,9 +3691,44 @@ impl IterativeResolver {
         self.server_score_value(&score, now)
     }
 
+    fn remember_zone_score_name(&self, zone: &str) -> u64 {
+        let zone = normalize_dns_name(zone);
+        let score_hash = zone_score_hash(&zone);
+        self.zone_score_names.entry(score_hash).or_insert(zone);
+        score_hash
+    }
+
+    fn authority_dead_until(
+        &self,
+        cut_score_hash: u64,
+        ip: Ipv4Addr,
+        now: Instant,
+    ) -> Option<Instant> {
+        if self.zone_rtt_enabled {
+            let key = ZoneAuthorityKey::new(cut_score_hash, ip);
+            if let Some(score) = self.zone_server_scores.get(&key) {
+                if let Some(deadline) = score.dead_until {
+                    if deadline > now {
+                        return Some(deadline);
+                    }
+                }
+                return None;
+            }
+            if cut_score_hash != self.root_score_hash {
+                return None;
+            }
+        }
+        self.server_scores.get(&ip).and_then(|score| {
+            let deadline = score.dead_until?;
+            (deadline > now).then_some(deadline)
+        })
+    }
+
     fn server_score_value(&self, score: &ServerScore, now: Instant) -> f64 {
         if score.dead_until.is_some_and(|deadline| deadline > now) {
-            self.stats.authority_dead_hits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .authority_dead_hits
+                .fetch_add(1, Ordering::Relaxed);
             return -1000.0;
         }
         let total = score.successes + score.failures;
@@ -3115,8 +3743,10 @@ impl IterativeResolver {
     }
 
     fn record_server_success(&self, cut_score_hash: u64, ip: Ipv4Addr, sample: Duration) {
-        let mut score = self.server_scores.entry(ip).or_default();
-        update_score_success(&mut score, sample);
+        if !self.zone_rtt_enabled || cut_score_hash == self.root_score_hash {
+            let mut score = self.server_scores.entry(ip).or_default();
+            update_score_success(&mut score, sample);
+        }
         if self.zone_rtt_enabled {
             let mut zone_score = self
                 .zone_server_scores
@@ -3124,16 +3754,20 @@ impl IterativeResolver {
                 .or_default();
             update_score_success(&mut zone_score, sample);
         }
-        self.stats.authority_successes.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .authority_successes
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_server_timeout(&self, cut_score_hash: u64, ip: Ipv4Addr) {
-        let mut score = self.server_scores.entry(ip).or_default();
-        update_score_timeout(
-            &mut score,
-            self.authority_timeout,
-            self.authority_cooldown_timeouts,
-        );
+        if !self.zone_rtt_enabled || cut_score_hash == self.root_score_hash {
+            let mut score = self.server_scores.entry(ip).or_default();
+            update_score_timeout(
+                &mut score,
+                self.authority_timeout,
+                self.authority_cooldown_timeouts,
+            );
+        }
         if self.zone_rtt_enabled {
             let mut zone_score = self
                 .zone_server_scores
@@ -3145,12 +3779,16 @@ impl IterativeResolver {
                 self.authority_cooldown_timeouts,
             );
         }
-        self.stats.authority_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .authority_timeouts
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_server_failure(&self, cut_score_hash: u64, ip: Ipv4Addr) {
-        let mut score = self.server_scores.entry(ip).or_default();
-        score.failures = score.failures.saturating_add(1);
+        if !self.zone_rtt_enabled || cut_score_hash == self.root_score_hash {
+            let mut score = self.server_scores.entry(ip).or_default();
+            score.failures = score.failures.saturating_add(1);
+        }
         if self.zone_rtt_enabled {
             let mut zone_score = self
                 .zone_server_scores
@@ -3158,7 +3796,9 @@ impl IterativeResolver {
                 .or_default();
             zone_score.failures = zone_score.failures.saturating_add(1);
         }
-        self.stats.authority_failures.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .authority_failures
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn timeout_for_cut(&self, cut_name: &str) -> Duration {
@@ -3169,7 +3809,12 @@ impl IterativeResolver {
         }
     }
 
-    fn timeout_for_batch(&self, cut_score_hash: u64, cut_name: &str, servers: &[Ipv4Addr]) -> Duration {
+    fn timeout_for_batch(
+        &self,
+        cut_score_hash: u64,
+        cut_name: &str,
+        servers: &[Ipv4Addr],
+    ) -> Duration {
         let fallback = self.timeout_for_cut(cut_name);
         if !self.dynamic_auth_timeout_enabled || query_zone_kind(cut_name) != QueryZoneKind::Auth {
             return fallback;
@@ -3210,10 +3855,10 @@ impl IterativeResolver {
     }
 
     fn authority_batch_size_for_cut(&self, cut_name: &str, server_count: usize) -> usize {
-        let fanout = if query_zone_kind(cut_name) == QueryZoneKind::Auth {
-            self.auth_authority_fanout
-        } else {
-            self.authority_fanout
+        let fanout = match query_zone_kind(cut_name) {
+            QueryZoneKind::Root => self.authority_fanout,
+            QueryZoneKind::Tld => self.tld_authority_fanout,
+            QueryZoneKind::Auth => self.auth_authority_fanout,
         };
         authority_batch_size(fanout, server_count)
     }
@@ -3260,7 +3905,10 @@ fn update_score_timeout(
 }
 
 fn dynamic_timeout_from_score(score: &ServerScore) -> Option<Duration> {
-    if score.dead_until.is_some_and(|deadline| deadline > Instant::now()) {
+    if score
+        .dead_until
+        .is_some_and(|deadline| deadline > Instant::now())
+    {
         return None;
     }
     let srtt = score.srtt?;
@@ -3269,6 +3917,63 @@ fn dynamic_timeout_from_score(score: &ServerScore) -> Option<Duration> {
         srtt.saturating_mul(4)
             .saturating_add(variance.saturating_mul(2)),
     )
+}
+
+fn server_score_from_warm_health(
+    health: &WarmAuthorityHealth,
+    now_unix: u64,
+    now_instant: Instant,
+) -> ServerScore {
+    ServerScore {
+        srtt: duration_from_micros(health.srtt_micros),
+        variance: duration_from_micros(health.variance_micros),
+        consecutive_timeouts: health.consecutive_timeouts,
+        successes: health.successes,
+        failures: health.failures,
+        dead_until: health
+            .dead_until_unix
+            .checked_sub(now_unix)
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| now_instant + Duration::from_secs(seconds)),
+    }
+}
+
+fn warm_health_from_score(
+    zone: &str,
+    ip: Ipv4Addr,
+    score: &ServerScore,
+    now: SystemTime,
+    now_instant: Instant,
+) -> Option<WarmAuthorityHealth> {
+    if score.successes == 0 && score.failures == 0 {
+        return None;
+    }
+    let dead_until_unix = score
+        .dead_until
+        .and_then(|deadline| deadline.checked_duration_since(now_instant))
+        .map(|ttl| unix_seconds(now + ttl))
+        .unwrap_or(0);
+    Some(WarmAuthorityHealth {
+        ip,
+        zone: normalize_dns_name(zone),
+        srtt_micros: micros_from_duration(score.srtt),
+        variance_micros: micros_from_duration(score.variance),
+        consecutive_timeouts: score.consecutive_timeouts,
+        successes: score.successes,
+        failures: score.failures,
+        dead_until_unix,
+        expires_at_unix: unix_seconds(now + AUTHORITY_HEALTH_TTL),
+    })
+}
+
+fn duration_from_micros(micros: u64) -> Option<Duration> {
+    (micros > 0).then(|| Duration::from_micros(micros))
+}
+
+fn micros_from_duration(duration: Option<Duration>) -> u64 {
+    duration
+        .map(|value| value.as_micros().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 struct CutLookupGuard<'a> {
@@ -3308,7 +4013,9 @@ impl Drop for AddrLookupGuard<'_> {
 fn lock_lookup_set(
     mutex: &Mutex<FastHashSet<String>>,
 ) -> std::sync::MutexGuard<'_, FastHashSet<String>> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn experimental_cached_addr_first_enabled() -> bool {
@@ -3327,6 +4034,14 @@ fn effective_auth_authority_fanout(config: &Config) -> usize {
         (0, auth_fanout) => auth_fanout,
         (fanout, 0) => fanout,
         (fanout, auth_fanout) => fanout.min(auth_fanout),
+    }
+}
+
+fn effective_tld_authority_fanout(config: &Config) -> usize {
+    if config.iterative_tld_authority_fanout == 0 {
+        config.iterative_authority_fanout
+    } else {
+        config.iterative_tld_authority_fanout
     }
 }
 
@@ -3443,32 +4158,6 @@ fn is_positive_minimized_response(message: &Message, qname: &str) -> bool {
         .any(|(owner, _)| owner == qname)
 }
 
-fn minimize_qname(qname: &str, cut_name: &str) -> String {
-    let qname = normalize_dns_name(qname);
-    let cut_name = normalize_dns_name(cut_name);
-    if qname == "." {
-        return ".".to_owned();
-    }
-
-    let q_labels = split_labels(&qname);
-    if cut_name == "." {
-        return q_labels
-            .last()
-            .map(|label| format!("{label}."))
-            .unwrap_or_else(|| ".".to_owned());
-    }
-    if qname == cut_name || !is_strict_subdomain(&qname, &cut_name) {
-        return qname;
-    }
-
-    let c_labels = split_labels(&cut_name);
-    if q_labels.len() <= c_labels.len() + 1 {
-        return qname;
-    }
-    let start = q_labels.len() - c_labels.len() - 1;
-    format!("{}.", q_labels[start..].join("."))
-}
-
 fn authority_batch_size(fanout: usize, available: usize) -> usize {
     if fanout == 0 || fanout > available {
         available
@@ -3525,14 +4214,11 @@ fn label_count(name: &str) -> usize {
     if name == "." {
         return 0;
     }
-    name.trim_end_matches('.').bytes().filter(|byte| *byte == b'.').count() + 1
-}
-
-fn split_labels(name: &str) -> Vec<&str> {
     name.trim_end_matches('.')
-        .split('.')
-        .filter(|label| !label.is_empty())
-        .collect()
+        .bytes()
+        .filter(|byte| *byte == b'.')
+        .count()
+        + 1
 }
 
 fn weighted_duration(
@@ -3594,12 +4280,13 @@ fn stack_key(qname: &str, qtype: RecordType) -> String {
 }
 
 fn root_zone_cut(ttl: Duration) -> ZoneCut {
-    ZoneCut {
-        name: ".".to_owned(),
-        score_hash: zone_score_hash("."),
-        servers: Arc::new(root_hints()),
-        expires: Instant::now() + ttl,
-    }
+    ZoneCut::new(
+        ".".to_owned(),
+        zone_score_hash("."),
+        Arc::new(root_hints()),
+        Instant::now() + ttl,
+        0,
+    )
 }
 
 fn cached_referral_response(cut: &ZoneCut, qname: &str, qtype: RecordType) -> Option<Message> {
@@ -3674,6 +4361,25 @@ fn root_hints() -> Vec<NameServer> {
     .collect()
 }
 
+fn is_root_hint_ip(ip: Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        [198, 41, 0, 4]
+            | [170, 247, 170, 2]
+            | [192, 33, 4, 12]
+            | [199, 7, 91, 13]
+            | [192, 203, 230, 10]
+            | [192, 5, 5, 241]
+            | [192, 112, 36, 4]
+            | [198, 97, 190, 53]
+            | [192, 36, 148, 17]
+            | [192, 58, 128, 30]
+            | [193, 0, 14, 129]
+            | [199, 7, 83, 42]
+            | [202, 12, 27, 33]
+    )
+}
+
 fn dedupe_servers(servers: &mut Vec<NameServer>) {
     let mut seen = fast_hashset_with_capacity(servers.len());
     servers.retain(|server| seen.insert(server.ip()));
@@ -3685,6 +4391,15 @@ fn add_network(target: &mut NetworkCounters, source: NetworkCounters) {
     target.tx_bytes += source.tx_bytes;
     target.rx_bytes += source.rx_bytes;
     target.tx_drops += source.tx_drops;
+}
+
+fn record_duplicate_suppression(resolver: &IterativeResolver, suppressed: usize) {
+    if suppressed > 0 {
+        resolver
+            .stats
+            .authority_duplicate_suppressed
+            .fetch_add(suppressed as u64, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -3877,13 +4592,6 @@ mod tests {
     }
 
     #[test]
-    fn qname_minimization_returns_next_label_below_cut() {
-        assert_eq!(minimize_qname("www.api.example.com.", "com."), "example.com.");
-        assert_eq!(minimize_qname("www.api.example.com.", "."), "com.");
-        assert_eq!(minimize_qname("example.com.", "com."), "example.com.");
-    }
-
-    #[test]
     fn strict_subdomain_requires_label_boundary() {
         assert!(is_strict_subdomain("www.example.com.", "example.com."));
         assert!(is_strict_subdomain("example.com.", "."));
@@ -3894,8 +4602,7 @@ mod tests {
 
     #[test]
     fn authority_cools_down_after_configured_timeouts() {
-        let resolver =
-            IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
+        let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         let ip = Ipv4Addr::new(192, 0, 2, 1);
         let root_hash = zone_score_hash(".");
         let threshold = resolver.authority_cooldown_timeouts;
@@ -3906,7 +4613,10 @@ mod tests {
         }
 
         resolver.record_server_timeout(root_hash, ip);
-        assert_eq!(resolver.authority_score(root_hash, ip, Instant::now()), -1000.0);
+        assert_eq!(
+            resolver.authority_score(root_hash, ip, Instant::now()),
+            -1000.0
+        );
     }
 
     #[test]
@@ -3930,6 +4640,46 @@ mod tests {
             -1000.0
         );
         assert!(resolver.authority_score(fast_hash, ip, Instant::now()) > 0.0);
+    }
+
+    #[test]
+    fn warm_cache_persists_zone_authority_scores() {
+        let config = Config {
+            iterative_zone_rtt: true,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let ip = Ipv4Addr::new(192, 0, 2, 3);
+        let slow_hash = resolver.remember_zone_score_name("slow.example.");
+        let fast_hash = resolver.remember_zone_score_name("fast.example.");
+        let now = SystemTime::now();
+
+        resolver.record_server_timeout(slow_hash, ip);
+        resolver.record_server_timeout(slow_hash, ip);
+        resolver.record_server_timeout(slow_hash, ip);
+        resolver.record_server_success(fast_hash, ip, Duration::from_millis(10));
+
+        let cache = resolver.export_warm_cache(now);
+        assert!(cache.authority_health_entries(now).any(|health| {
+            health.zone == "slow.example." && health.ip == ip && health.consecutive_timeouts >= 3
+        }));
+        assert!(cache.authority_health_entries(now).any(|health| {
+            health.zone == "fast.example." && health.ip == ip && health.successes >= 1
+        }));
+
+        let loaded = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        loaded.load_warm_cache(&cache, now);
+        let loaded_slow = loaded
+            .zone_server_scores
+            .get(&ZoneAuthorityKey::new(slow_hash, ip))
+            .expect("slow zone authority score should load");
+
+        assert_eq!(loaded_slow.consecutive_timeouts, 3);
+        assert!(loaded.authority_score(fast_hash, ip, Instant::now()) > 0.0);
+        assert!(
+            loaded.authority_score(slow_hash, ip, Instant::now())
+                < loaded.authority_score(fast_hash, ip, Instant::now())
+        );
     }
 
     #[test]
@@ -3963,13 +4713,7 @@ mod tests {
 
         let mut visited = HashSet::new();
         let cut = resolver
-            .build_referral_cut(
-                "www.child.example.",
-                "example.",
-                &message,
-                8,
-                &mut visited,
-            )
+            .build_referral_cut("www.child.example.", "example.", &message, 8, &mut visited)
             .expect("referral should build")
             .expect("referral should exist");
         let snapshot = resolver.snapshot();
@@ -3989,8 +4733,7 @@ mod tests {
             iterative_qname_minimize: false,
             ..Config::default()
         };
-        let resolver =
-            IterativeResolver::with_client(&config, Arc::new(EmptyReferralClient));
+        let resolver = IterativeResolver::with_client(&config, Arc::new(EmptyReferralClient));
         let outcome = resolver
             .resolve("www.child.example.", RecordType::A)
             .expect("empty delegation should return fallback referral");
@@ -4029,11 +4772,7 @@ mod tests {
         let mut visited = fast_hashset();
 
         let outcome = resolver
-            .resolve_normalized_with_fast_visited(
-                "www.child.example.",
-                RecordType::A,
-                &mut visited,
-            )
+            .resolve_normalized_with_fast_visited("www.child.example.", RecordType::A, &mut visited)
             .expect("normalized fast path should resolve like the regular path");
 
         assert!(has_authority_ns(&outcome.message));
@@ -4044,15 +4783,13 @@ mod tests {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         resolver.cut_cache.insert(
             "child.example.".to_owned(),
-            ZoneCut {
-                name: "child.example.".to_owned(),
-                score_hash: zone_score_hash("child.example."),
-                servers: Arc::new(vec![NameServer::new(
-                    "ns1.child.example.",
-                    [192, 0, 2, 53],
-                )]),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
+            ZoneCut::new(
+                "child.example.".to_owned(),
+                zone_score_hash("child.example."),
+                Arc::new(vec![NameServer::new("ns1.child.example.", [192, 0, 2, 53])]),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                0,
+            ),
         );
 
         let outcome = resolver
@@ -4094,12 +4831,13 @@ mod tests {
             Duration::from_millis(10),
         );
         resolver.record_server_timeout(zone_hash, Ipv4Addr::new(192, 0, 2, 5));
-        let cut = ZoneCut {
-            name: ".".to_owned(),
-            score_hash: zone_hash,
-            servers: Arc::new(servers),
-            expires: Instant::now() + DEFAULT_ZONE_TTL,
-        };
+        let cut = ZoneCut::new(
+            ".".to_owned(),
+            zone_hash,
+            Arc::new(servers),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            0,
+        );
 
         let ordered = resolver
             .ordered_server_ips(&cut, "")
@@ -4118,13 +4856,78 @@ mod tests {
     }
 
     #[test]
+    fn all_dead_tld_cut_probes_one_rotated_parent_authority() {
+        let config = Config {
+            iterative_tld_authority_fanout: 4,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let zone_hash = zone_score_hash("com.");
+        let servers = vec![
+            NameServer::new("a.gtld-servers.net.", [192, 0, 2, 1]),
+            NameServer::new("b.gtld-servers.net.", [192, 0, 2, 2]),
+            NameServer::new("c.gtld-servers.net.", [192, 0, 2, 3]),
+            NameServer::new("d.gtld-servers.net.", [192, 0, 2, 4]),
+        ];
+        for server in &servers {
+            let ip = Ipv4Addr::from(server.ip());
+            for _ in 0..resolver.authority_cooldown_timeouts {
+                resolver.record_server_timeout(zone_hash, ip);
+            }
+        }
+        let cut = ZoneCut::new(
+            "com.".to_owned(),
+            zone_hash,
+            Arc::new(servers),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            0,
+        );
+
+        let ordered = resolver
+            .ordered_server_ips(&cut, "www.example.com.")
+            .expect("dead TLD cut should still allow a parent probe");
+        let snapshot = resolver.snapshot();
+
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(snapshot.authority_dead_filtered, 4);
+        assert_eq!(snapshot.authority_dead_cut_failures, 0);
+    }
+
+    #[test]
+    fn all_dead_auth_cut_fails_fast() {
+        let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
+        let zone_hash = zone_score_hash("example.com.");
+        let servers = vec![
+            NameServer::new("ns1.example.com.", [192, 0, 2, 11]),
+            NameServer::new("ns2.example.com.", [192, 0, 2, 12]),
+        ];
+        for server in &servers {
+            let ip = Ipv4Addr::from(server.ip());
+            for _ in 0..resolver.authority_cooldown_timeouts {
+                resolver.record_server_timeout(zone_hash, ip);
+            }
+        }
+        let cut = ZoneCut::new(
+            "example.com.".to_owned(),
+            zone_hash,
+            Arc::new(servers),
+            Instant::now() + DEFAULT_ZONE_TTL,
+            0,
+        );
+
+        let result = resolver.ordered_server_ips(&cut, "www.example.com.");
+        let snapshot = resolver.snapshot();
+
+        assert!(matches!(result, Err(ResolveError::Timeout)));
+        assert_eq!(snapshot.authority_dead_filtered, 2);
+        assert_eq!(snapshot.authority_dead_cut_failures, 1);
+    }
+
+    #[test]
     fn evented_authority_batch_records_success_like_blocking_batch() {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         let zone_hash = zone_score_hash("child.example.");
-        let servers = [
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(192, 0, 2, 11),
-        ];
+        let servers = [Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 11)];
         let batch = resolver.register_evented_authority_batch(EventedAuthorityBatch::new(
             AuthorityBatchTarget::new(
                 "child.example.",
@@ -4165,7 +4968,15 @@ mod tests {
         assert_eq!(snapshot.authority_successes, 1);
         assert_eq!(snapshot.tx_payload_bytes, 80);
         assert_eq!(snapshot.rx_payload_bytes, 120);
-        assert_eq!(snapshot.authority_score_size, 1);
+        assert_eq!(snapshot.authority_score_size, 0);
+        let zone_score = resolver
+            .zone_server_scores
+            .get(&ZoneAuthorityKey::new(
+                zone_hash,
+                Ipv4Addr::new(192, 0, 2, 11),
+            ))
+            .expect("zone-scoped authority score should be recorded");
+        assert_eq!(zone_score.successes, 1);
         let discovered_ns = resolver.discovered_ns_records();
         assert_eq!(discovered_ns.len(), 1);
         assert_eq!(discovered_ns[0].name, "child.example.");
@@ -4177,10 +4988,7 @@ mod tests {
     fn evented_authority_batch_records_timeout_for_every_server() {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         let zone_hash = zone_score_hash("child.example.");
-        let servers = [
-            Ipv4Addr::new(192, 0, 2, 20),
-            Ipv4Addr::new(192, 0, 2, 21),
-        ];
+        let servers = [Ipv4Addr::new(192, 0, 2, 20), Ipv4Addr::new(192, 0, 2, 21)];
         let batch = resolver.register_evented_authority_batch(EventedAuthorityBatch::new(
             AuthorityBatchTarget::new(
                 "child.example.",
@@ -4200,17 +5008,21 @@ mod tests {
         assert_eq!(snapshot.timeouts, 1);
         assert_eq!(snapshot.auth_query_timeouts, 1);
         assert_eq!(snapshot.authority_timeouts, 2);
-        assert_eq!(snapshot.authority_score_size, 2);
+        assert_eq!(snapshot.authority_score_size, 0);
+        for server in servers {
+            let zone_score = resolver
+                .zone_server_scores
+                .get(&ZoneAuthorityKey::new(zone_hash, server))
+                .expect("zone-scoped timeout should be recorded");
+            assert_eq!(zone_score.consecutive_timeouts, 1);
+        }
     }
 
     #[test]
     fn evented_authority_tracker_completes_batches_by_sequence() {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         let zone_hash = zone_score_hash("child.example.");
-        let servers = [
-            Ipv4Addr::new(192, 0, 2, 30),
-            Ipv4Addr::new(192, 0, 2, 31),
-        ];
+        let servers = [Ipv4Addr::new(192, 0, 2, 30), Ipv4Addr::new(192, 0, 2, 31)];
         let mut tracker = EventedAuthorityTracker::with_capacity(2);
         let first = EventedAuthorityBatch::new(
             AuthorityBatchTarget::new(
@@ -4253,9 +5065,11 @@ mod tests {
         assert_eq!(matched.responder, Some(Ipv4Addr::new(192, 0, 2, 31)));
         assert_eq!(tracker.len(), 1);
 
-        assert!(tracker
-            .complete(&resolver, 999, Err(ResolveError::Timeout))
-            .is_none());
+        assert!(
+            tracker
+                .complete(&resolver, 999, Err(ResolveError::Timeout))
+                .is_none()
+        );
         assert!(matches!(
             tracker
                 .complete(&resolver, 100, Err(ResolveError::Timeout))
@@ -4274,7 +5088,7 @@ mod tests {
     }
 
     #[test]
-    fn evented_authority_request_submits_minimized_cached_cut_query() {
+    fn evented_authority_request_submits_requested_cached_cut_query() {
         let config = Config::default();
         let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
         let zone_hash = zone_score_hash("example.com.");
@@ -4284,12 +5098,13 @@ mod tests {
         ];
         resolver.cut_cache.insert(
             "example.com.".to_owned(),
-            ZoneCut {
-                name: "example.com.".to_owned(),
-                score_hash: zone_hash,
-                servers: Arc::new(servers),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
+            ZoneCut::new(
+                "example.com.".to_owned(),
+                zone_hash,
+                Arc::new(servers),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                0,
+            ),
         );
         let client = RecordingEventedClient::default();
         let mut tracker = EventedAuthorityTracker::with_capacity(4);
@@ -4298,8 +5113,8 @@ mod tests {
             .prepare_evented_authority_request("www.api.example.com.", RecordType::A)
             .expect("evented request should prepare from cached cut");
 
-        assert_eq!(request.query_name(), "api.example.com.");
-        assert_eq!(request.query_type(), RecordType::NS);
+        assert_eq!(request.query_name(), "www.api.example.com.");
+        assert_eq!(request.query_type(), RecordType::A);
         assert_eq!(request.timeout(), config.iterative_auth_timeout);
         assert_eq!(request.server_count(), 2);
 
@@ -4311,8 +5126,8 @@ mod tests {
             .expect("evented client should record one submission");
 
         assert_eq!(handle.sequence(), 1);
-        assert_eq!(record.qname, "api.example.com.");
-        assert_eq!(record.qtype, RecordType::NS);
+        assert_eq!(record.qname, "www.api.example.com.");
+        assert_eq!(record.qtype, RecordType::A);
         assert_eq!(record.timeout, config.iterative_auth_timeout);
         assert!(record.edns_enabled);
         assert_eq!(
@@ -4375,61 +5190,6 @@ mod tests {
         assert_eq!(final_outcome.network.rx_bytes, 84);
         assert_eq!(final_outcome.responder, None);
         assert_eq!(final_outcome.rtt, None);
-    }
-
-    #[test]
-    fn evented_authority_request_continues_after_positive_minimized_response() {
-        let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
-        let com_hash = zone_score_hash("com.");
-        let servers = vec![
-            NameServer::new("ns1.com.", [192, 0, 2, 60]),
-            NameServer::new("ns2.com.", [192, 0, 2, 61]),
-        ];
-        resolver.cut_cache.insert(
-            "com.".to_owned(),
-            ZoneCut {
-                name: "com.".to_owned(),
-                score_hash: com_hash,
-                servers: Arc::new(servers),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
-        );
-        let request = resolver
-            .prepare_evented_authority_request("www.api.example.com.", RecordType::A)
-            .expect("first minimized request should prepare");
-        assert_eq!(request.query_name(), "example.com.");
-        assert_eq!(request.query_type(), RecordType::NS);
-
-        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
-        message.add_query(Query::query(test_name("example.com."), RecordType::NS));
-        message.add_answer(Record::from_rdata(
-            test_name("example.com."),
-            600,
-            RData::NS(NS(test_name("ns1.example.com."))),
-        ));
-        let action = resolver
-            .complete_evented_authority_request(
-                request,
-                ResolveOutcome {
-                    message,
-                    network: NetworkCounters::default(),
-                    responder: Some(Ipv4Addr::new(192, 0, 2, 60)),
-                    rtt: Some(Duration::from_millis(5)),
-                },
-            )
-            .expect("positive minimized response should continue");
-        let EventedAuthorityAction::Continue(continuation) = action else {
-            panic!("positive minimized response should prepare a follow-up request");
-        };
-        let next_request = continuation.request();
-
-        assert_eq!(next_request.query_name(), "api.example.com.");
-        assert_eq!(next_request.query_type(), RecordType::NS);
-        assert_eq!(next_request.server_count(), 2);
-        let network = continuation.network();
-        assert_eq!(network.tx_bytes, 0);
-        assert_eq!(network.rx_bytes, 0);
-        assert!(resolver.cut_cache.contains_key("example.com."));
     }
 
     #[test]
@@ -4597,33 +5357,38 @@ mod tests {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         resolver.cut_cache.insert(
             "com.".to_owned(),
-            ZoneCut {
-                name: "com.".to_owned(),
-                score_hash: zone_score_hash("com."),
-                servers: Arc::new(vec![NameServer::new("ns1.com.", [192, 0, 2, 90])]),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
+            ZoneCut::new(
+                "com.".to_owned(),
+                zone_score_hash("com."),
+                Arc::new(vec![NameServer::new("ns1.com.", [192, 0, 2, 90])]),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                0,
+            ),
         );
-        let mut state = EventedDomainState::start(
-            &resolver,
-            "www.api.example.com.",
-            RecordType::A,
-        )
-        .expect("evented domain state should start");
-        assert_eq!(state.current_request().query_name(), "example.com.");
+        let mut state = EventedDomainState::start(&resolver, "www.api.example.com.", RecordType::A)
+            .expect("evented domain state should start");
+        assert_eq!(state.current_request().query_name(), "www.api.example.com.");
 
-        let mut minimized = Message::new(7, MessageType::Response, OpCode::Query);
-        minimized.add_query(Query::query(test_name("example.com."), RecordType::NS));
-        minimized.add_answer(Record::from_rdata(
+        let mut referral = Message::new(7, MessageType::Response, OpCode::Query);
+        referral.add_query(Query::query(
+            test_name("www.api.example.com."),
+            RecordType::A,
+        ));
+        referral.add_authority(Record::from_rdata(
             test_name("example.com."),
             600,
             RData::NS(NS(test_name("ns1.example.com."))),
+        ));
+        referral.add_additional(Record::from_rdata(
+            test_name("ns1.example.com."),
+            600,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 91))),
         ));
         let action = state
             .complete_authority_request(
                 &resolver,
                 ResolveOutcome {
-                    message: minimized,
+                    message: referral,
                     network: NetworkCounters {
                         tx_packets: 1,
                         rx_packets: 1,
@@ -4635,14 +5400,17 @@ mod tests {
                     rtt: Some(Duration::from_millis(4)),
                 },
             )
-            .expect("minimized response should advance state");
+            .expect("referral response should advance state");
         assert!(matches!(action, EventedDomainAction::Continue));
-        assert_eq!(state.current_request().query_name(), "api.example.com.");
+        assert_eq!(state.current_request().query_name(), "www.api.example.com.");
         assert_eq!(state.network().tx_bytes, 40);
         assert_eq!(state.network().rx_bytes, 80);
 
         let mut answer = Message::new(9, MessageType::Response, OpCode::Query);
-        answer.add_query(Query::query(test_name("www.api.example.com."), RecordType::A));
+        answer.add_query(Query::query(
+            test_name("www.api.example.com."),
+            RecordType::A,
+        ));
         answer.metadata.authoritative = true;
         answer.add_answer(Record::from_rdata(
             test_name("www.api.example.com."),
@@ -4684,32 +5452,37 @@ mod tests {
         let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
         resolver.cut_cache.insert(
             "com.".to_owned(),
-            ZoneCut {
-                name: "com.".to_owned(),
-                score_hash: zone_score_hash("com."),
-                servers: Arc::new(vec![NameServer::new("ns1.com.", [192, 0, 2, 92])]),
-                expires: Instant::now() + DEFAULT_ZONE_TTL,
-            },
+            ZoneCut::new(
+                "com.".to_owned(),
+                zone_score_hash("com."),
+                Arc::new(vec![NameServer::new("ns1.com.", [192, 0, 2, 92])]),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                0,
+            ),
         );
         let client = RecordingEventedClient::default();
         let mut scheduler = EventedDomainScheduler::with_capacity(4);
-        let state = EventedDomainState::start(
-            &resolver,
-            "www.api.example.com.",
-            RecordType::A,
-        )
-        .expect("domain state should start");
+        let state = EventedDomainState::start(&resolver, "www.api.example.com.", RecordType::A)
+            .expect("domain state should start");
         let first = scheduler
             .submit(&resolver, &client, state)
             .expect("first request should submit");
         assert_eq!(scheduler.len(), 1);
 
-        let mut minimized = Message::new(7, MessageType::Response, OpCode::Query);
-        minimized.add_query(Query::query(test_name("example.com."), RecordType::NS));
-        minimized.add_answer(Record::from_rdata(
+        let mut referral = Message::new(7, MessageType::Response, OpCode::Query);
+        referral.add_query(Query::query(
+            test_name("www.api.example.com."),
+            RecordType::A,
+        ));
+        referral.add_authority(Record::from_rdata(
             test_name("example.com."),
             600,
             RData::NS(NS(test_name("ns1.example.com."))),
+        ));
+        referral.add_additional(Record::from_rdata(
+            test_name("ns1.example.com."),
+            600,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 93))),
         ));
         let action = scheduler
             .complete(
@@ -4718,7 +5491,7 @@ mod tests {
                 EventedQueryCompletion {
                     sequence: first.sequence(),
                     result: Ok(ResolveOutcome {
-                        message: minimized,
+                        message: referral,
                         network: NetworkCounters {
                             tx_packets: 1,
                             rx_packets: 1,
@@ -4732,15 +5505,18 @@ mod tests {
                 },
             )
             .expect("known completion should match")
-            .expect("minimized completion should advance");
+            .expect("referral completion should advance");
         let EventedDomainSchedulerAction::Pending(second) = action else {
-            panic!("minimized completion should resubmit the domain");
+            panic!("referral completion should resubmit the domain");
         };
         assert_eq!(second.sequence(), 2);
         assert_eq!(scheduler.len(), 1);
 
         let mut answer = Message::new(9, MessageType::Response, OpCode::Query);
-        answer.add_query(Query::query(test_name("www.api.example.com."), RecordType::A));
+        answer.add_query(Query::query(
+            test_name("www.api.example.com."),
+            RecordType::A,
+        ));
         answer.metadata.authoritative = true;
         answer.add_answer(Record::from_rdata(
             test_name("www.api.example.com."),
@@ -4779,6 +5555,98 @@ mod tests {
     }
 
     #[test]
+    fn evented_domain_state_skips_already_queried_authority_ip() {
+        let resolver = IterativeResolver::with_client(&Config::default(), Arc::new(TimeoutClient));
+        let mut state = EventedDomainState::start(&resolver, "www.api.example.com.", RecordType::A)
+            .expect("domain state should start");
+        let first_server = state.current_request().authority_servers()[0];
+        let second_server = Ipv4Addr::new(192, 0, 2, 200);
+
+        state.mark_current_request_submitted();
+        state.current_request.target.servers =
+            ServerBatch::from_slice(&[first_server, second_server]);
+        state
+            .prepare_current_request_for_submit(&resolver)
+            .expect("unqueried authority should remain");
+
+        assert_eq!(
+            state.current_request().authority_servers(),
+            &[second_server]
+        );
+        assert_eq!(resolver.snapshot().authority_duplicate_suppressed, 1);
+    }
+
+    #[test]
+    fn evented_domain_state_retries_next_authority_fanout() {
+        let config = Config {
+            iterative_authority_fanout: 2,
+            iterative_auth_authority_fanout: 2,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let zone_hash = zone_score_hash("example.com.");
+        resolver.cut_cache.insert(
+            "example.com.".to_owned(),
+            ZoneCut::new(
+                "example.com.".to_owned(),
+                zone_hash,
+                Arc::new(vec![
+                    NameServer::new("ns1.example.com.", [192, 0, 2, 1]),
+                    NameServer::new("ns2.example.com.", [192, 0, 2, 2]),
+                    NameServer::new("ns3.example.com.", [192, 0, 2, 3]),
+                    NameServer::new("ns4.example.com.", [192, 0, 2, 4]),
+                ]),
+                Instant::now() + DEFAULT_ZONE_TTL,
+                0,
+            ),
+        );
+        let mut state = EventedDomainState::start(&resolver, "www.api.example.com.", RecordType::A)
+            .expect("domain state should start");
+        let first_batch = state.current_request().authority_servers().to_vec();
+
+        state.mark_current_request_submitted();
+        state
+            .prepare_current_request_for_submit(&resolver)
+            .expect("next authority batch should be selected");
+        let second_batch = state.current_request().authority_servers();
+
+        assert_eq!(first_batch.len(), 2);
+        assert_eq!(second_batch.len(), 2);
+        assert!(!second_batch.iter().any(|ip| first_batch.contains(ip)));
+        assert_eq!(resolver.snapshot().authority_duplicate_suppressed, 2);
+    }
+
+    #[test]
+    fn evented_domain_scheduler_deferred_expiration_returns_retry_state() {
+        let config = Config {
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_millis(1),
+            iterative_authority_fanout: 2,
+            iterative_auth_authority_fanout: 2,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let client = RecordingEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(4);
+        let state = EventedDomainState::start(&resolver, "www.example.com.", RecordType::A)
+            .expect("domain state should start");
+        let handle = scheduler
+            .submit(&resolver, &client, state)
+            .expect("request should submit");
+
+        let expired = scheduler
+            .expire_due_deferred(&resolver, Instant::now() + Duration::from_millis(2))
+            .expect("pending domain should expire");
+
+        assert_eq!(expired.0, handle.sequence());
+        assert!(matches!(
+            expired.1,
+            Ok(EventedDomainDeferredAction::Ready(_))
+        ));
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
     fn evented_domain_scheduler_expires_pending_domain() {
         let config = Config {
             iterative_qname_minimize: false,
@@ -4800,6 +5668,136 @@ mod tests {
 
         assert_eq!(expired.0, handle.sequence());
         assert!(matches!(expired.1, Err(ResolveError::Timeout)));
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn evented_domain_scheduler_expires_due_deadline_behind_future_deadline() {
+        let config = Config {
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_secs(60),
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let client = RecordingEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(4);
+        let first = EventedDomainState::start(&resolver, "first.example.", RecordType::A)
+            .expect("first domain state should start");
+        let second = EventedDomainState::start(&resolver, "second.example.", RecordType::A)
+            .expect("second domain state should start");
+        let first_handle = scheduler
+            .submit(&resolver, &client, first)
+            .expect("first request should submit");
+        let second_handle = scheduler
+            .submit(&resolver, &client, second)
+            .expect("second request should submit");
+        let now = Instant::now();
+        let future_deadline = now + Duration::from_secs(60);
+        let due_deadline = now - Duration::from_millis(1);
+
+        scheduler
+            .domains
+            .get_mut(&first_handle.sequence())
+            .expect("first request should be pending")
+            .deadline = future_deadline;
+        scheduler
+            .domains
+            .get_mut(&second_handle.sequence())
+            .expect("second request should be pending")
+            .deadline = due_deadline;
+        scheduler.deadlines.clear();
+        scheduler.deadlines.push_back(EventedDomainDeadline {
+            sequence: first_handle.sequence(),
+            deadline: future_deadline,
+        });
+        scheduler.deadlines.push_back(EventedDomainDeadline {
+            sequence: second_handle.sequence(),
+            deadline: due_deadline,
+        });
+
+        let expired = scheduler
+            .expire_due(&resolver, now)
+            .expect("due second domain should expire behind future first domain");
+
+        assert_eq!(expired.0, second_handle.sequence());
+        assert!(matches!(expired.1, Err(ResolveError::Timeout)));
+        assert_eq!(scheduler.len(), 1);
+        assert!(scheduler.domains.contains_key(&first_handle.sequence()));
+    }
+
+    #[test]
+    fn evented_domain_scheduler_drops_domain_when_authority_tracker_is_missing() {
+        let config = Config {
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_millis(1),
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let client = RecordingEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(4);
+        let state = EventedDomainState::start(&resolver, "orphan.example.", RecordType::A)
+            .expect("domain state should start");
+        let handle = scheduler
+            .submit(&resolver, &client, state)
+            .expect("request should submit");
+        scheduler.authority.pending.clear();
+
+        let expired = scheduler
+            .expire_due(&resolver, Instant::now() + Duration::from_millis(2))
+            .expect("orphaned scheduler domain should be dropped");
+
+        assert_eq!(expired.0, handle.sequence());
+        assert!(matches!(expired.1, Err(ResolveError::Timeout)));
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn evented_domain_scheduler_drops_domain_with_missing_deadline() {
+        let config = Config {
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_millis(1),
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let client = RecordingEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(4);
+        let state =
+            EventedDomainState::start(&resolver, "missing-deadline.example.", RecordType::A)
+                .expect("domain state should start");
+        let handle = scheduler
+            .submit(&resolver, &client, state)
+            .expect("request should submit");
+        scheduler.deadlines.clear();
+
+        let expired = scheduler
+            .expire_due(&resolver, Instant::now() + Duration::from_millis(2))
+            .expect("domain with missing deadline should be dropped");
+
+        assert_eq!(expired.0, handle.sequence());
+        assert!(matches!(expired.1, Err(ResolveError::Timeout)));
+        assert!(scheduler.is_empty());
+    }
+
+    #[test]
+    fn evented_domain_scheduler_force_times_out_one_domain() {
+        let config = Config {
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_secs(60),
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let client = RecordingEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(4);
+        let state = EventedDomainState::start(&resolver, "tail.example.", RecordType::A)
+            .expect("domain state should start");
+        let handle = scheduler
+            .submit(&resolver, &client, state)
+            .expect("request should submit");
+
+        assert_eq!(
+            scheduler.force_timeout_one(&resolver),
+            Some(handle.sequence())
+        );
         assert!(scheduler.is_empty());
     }
 

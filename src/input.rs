@@ -74,12 +74,13 @@ impl DomainSource {
     ///
     /// Returns `InputError` if file I/O fails.
     pub fn count(&self) -> Result<usize, InputError> {
-        let mut count = 0usize;
-        self.for_each(|_| {
-            count += 1;
-            Ok(())
-        })?;
-        Ok(count)
+        match self {
+            Self::File(path) => count_file(path),
+            Self::Inline(domains) => Ok(domains
+                .iter()
+                .filter(|domain| domain_line_has_value(domain))
+                .count()),
+        }
     }
 }
 
@@ -137,6 +138,14 @@ pub fn read_items_from_file(path: impl AsRef<Path>) -> Result<Vec<String>, Input
 ///
 /// Cleaned domain, or `None` for blanks/comments.
 pub fn normalize_domain_line(line: &str) -> Option<String> {
+    normalized_domain_slice(line).map(str::to_owned)
+}
+
+fn domain_line_has_value(line: &str) -> bool {
+    normalized_domain_slice(line).is_some()
+}
+
+fn normalized_domain_slice(line: &str) -> Option<&str> {
     let mut value = line.trim();
     if value.is_empty() || value.starts_with('#') {
         return None;
@@ -144,11 +153,34 @@ pub fn normalize_domain_line(line: &str) -> Option<String> {
     if let Some((before, _)) = value.split_once('#') {
         value = before.trim();
     }
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_owned())
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn count_file(path: &Path) -> Result<usize, InputError> {
+    let path_text = path.display().to_string();
+    let file = File::open(path).map_err(|source| InputError::OpenFile {
+        path: path_text.clone(),
+        source,
+    })?;
+    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, file);
+    let mut line = String::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|source| InputError::ReadFile {
+                path: path_text.clone(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        if domain_line_has_value(&line) {
+            count += 1;
+        }
     }
+    Ok(count)
 }
 
 fn stream_file<F>(path: &Path, mut visit: F) -> Result<(), InputError>
@@ -179,7 +211,10 @@ mod tests {
 
     #[test]
     fn normalizes_domain_lines() {
-        assert_eq!(normalize_domain_line(" example.com # x "), Some("example.com".to_owned()));
+        assert_eq!(
+            normalize_domain_line(" example.com # x "),
+            Some("example.com".to_owned())
+        );
         assert_eq!(normalize_domain_line("# x"), None);
         assert_eq!(normalize_domain_line("   "), None);
     }

@@ -6,6 +6,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::authority_budget::Ipv4Cidr;
+use crate::warm_cache::default_warm_cache_file;
+
 /// Runtime configuration for the pugdns binary.
 ///
 /// Field names intentionally remain stable so existing YAML/JSON configuration
@@ -39,6 +42,10 @@ pub struct Config {
     pub retries: usize,
     /// Iterative worker count.
     pub iterative_workers: usize,
+    /// Iterative engine: fused, evented, or legacy.
+    pub iterative_engine: String,
+    /// Authority scheduling profile: fast-bounded, respectful, or lab.
+    pub authority_profile: String,
     /// Iterative per-authority timeout.
     #[serde(with = "humantime_serde")]
     pub iterative_timeout: Duration,
@@ -52,12 +59,14 @@ pub struct Config {
     pub iterative_cut_coalesce_wait: Duration,
     /// Maximum iterative referral/CNAME depth.
     pub iterative_max_depth: usize,
-    /// Whether QNAME minimization is enabled.
+    /// Retained for configuration compatibility; effective runtime always disables QNAME minimization.
     pub iterative_qname_minimize: bool,
     /// Iterative CNAME behavior: stop or chase.
     pub iterative_cname: String,
     /// Maximum authorities queried per zone cut. Zero means all.
     pub iterative_authority_fanout: usize,
+    /// Maximum TLD authorities queried per batch. Zero inherits authority fanout.
+    pub iterative_tld_authority_fanout: usize,
     /// Maximum non-TLD authorities queried per batch. Zero inherits authority fanout.
     pub iterative_auth_authority_fanout: usize,
     /// Consecutive authority batch timeouts before a server enters cooldown.
@@ -83,6 +92,32 @@ pub struct Config {
     /// Active AF_XDP client wait before blocking on the response channel.
     #[serde(with = "humantime_serde")]
     pub iterative_xdp_client_spin: Duration,
+    /// Enable persistent iterative warm cache.
+    pub warm_cache_enabled: bool,
+    /// Persistent iterative warm-cache path.
+    pub warm_cache_file: String,
+    /// Per-authority-IP QPS override. Zero inherits `authority_profile`.
+    pub authority_ip_qps: u32,
+    /// Per-authority-IP burst override. Zero inherits `authority_profile`.
+    pub authority_ip_burst: u32,
+    /// Per-authority-IP in-flight override. Zero inherits `authority_profile`.
+    pub authority_ip_inflight: u32,
+    /// Per-IPv4 `/24` QPS override. Zero inherits `authority_profile`.
+    pub authority_prefix_qps: u32,
+    /// Per-IPv4 `/24` burst override. Zero inherits `authority_profile`.
+    pub authority_prefix_burst: u32,
+    /// Per-IPv4 `/24` in-flight override. Zero inherits `authority_profile`.
+    pub authority_prefix_inflight: u32,
+    /// Per-zone QPS override. Zero inherits `authority_profile`.
+    pub authority_zone_qps: u32,
+    /// Per-zone burst override. Zero inherits `authority_profile`.
+    pub authority_zone_burst: u32,
+    /// Per-zone in-flight override. Zero inherits `authority_profile`.
+    pub authority_zone_inflight: u32,
+    /// Authority IP/CIDR denylist.
+    pub authority_deny_ips: Vec<String>,
+    /// Authority zone denylist.
+    pub authority_deny_zones: Vec<String>,
     /// Maximum AF_XDP TX batch size.
     pub max_batch_size: usize,
     /// Maximum unresolved domains in flight.
@@ -190,17 +225,20 @@ impl Default for Config {
             xdp_mode: "generic".to_owned(),
             domain: String::new(),
             resolve_mode: "recursive".to_owned(),
-            retry_timeout: Duration::from_secs(1),
-            retries: 5,
+            retry_timeout: Duration::from_millis(300),
+            retries: 4,
             iterative_workers: 7360,
+            iterative_engine: "fused".to_owned(),
+            authority_profile: "fast-bounded".to_owned(),
             iterative_timeout: Duration::from_millis(250),
-            iterative_auth_timeout: Duration::from_millis(125),
+            iterative_auth_timeout: Duration::from_millis(800),
             iterative_dynamic_auth_timeout: false,
             iterative_cut_coalesce_wait: Duration::ZERO,
             iterative_max_depth: 32,
-            iterative_qname_minimize: true,
+            iterative_qname_minimize: false,
             iterative_cname: "stop".to_owned(),
             iterative_authority_fanout: 6,
+            iterative_tld_authority_fanout: 0,
             iterative_auth_authority_fanout: 5,
             iterative_authority_cooldown_timeouts: 3,
             iterative_hedge_delay: Duration::from_millis(20),
@@ -212,16 +250,29 @@ impl Default for Config {
             iterative_referral_immediate_servers: 1,
             iterative_referral_address_timeout_fallback: true,
             iterative_xdp_client_spin: Duration::ZERO,
+            warm_cache_enabled: true,
+            warm_cache_file: default_warm_cache_file(),
+            authority_ip_qps: 5_000,
+            authority_ip_burst: 10_000,
+            authority_ip_inflight: 2_048,
+            authority_prefix_qps: 25_000,
+            authority_prefix_burst: 50_000,
+            authority_prefix_inflight: 8_192,
+            authority_zone_qps: 50_000,
+            authority_zone_burst: 100_000,
+            authority_zone_inflight: 65_535,
+            authority_deny_ips: Vec::new(),
+            authority_deny_zones: Vec::new(),
             max_batch_size: 524_288,
-            inflight_limit: 0,
-            poll_timeout_ms: 1,
+            inflight_limit: 4096,
+            poll_timeout_ms: 0,
             tx_batch_adaptive: true,
             tx_batch_min: 16,
             tx_batch_start: 0,
             tx_batch_max: 0,
             tx_coalesce_duration: Duration::ZERO,
             tx_coalesce_min: 32,
-            adaptive_traffic: true,
+            adaptive_traffic: false,
             adaptive_min_inflight: 8192,
             adaptive_start_inflight: 0,
             adaptive_max_inflight: 0,
@@ -247,7 +298,7 @@ impl Default for Config {
             metrics_file: String::new(),
             skip_codes: Vec::new(),
             verbose: false,
-            stats_interval: "500ms".to_owned(),
+            stats_interval: "2s".to_owned(),
             quiet: false,
             progress: "auto".to_owned(),
             summary: "text".to_owned(),
@@ -320,10 +371,12 @@ impl Config {
             source,
         })?;
         match lower_extension(path).as_deref() {
-            Some("json") => serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
-                path: path_text,
-                message: source.to_string(),
-            }),
+            Some("json") => {
+                serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+                    path: path_text,
+                    message: source.to_string(),
+                })
+            }
             Some("yaml" | "yml") => {
                 serde_yaml::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
                     path: path_text,
@@ -352,12 +405,12 @@ impl Config {
         let path = path.as_ref();
         let path_text = path.display().to_string();
         let bytes = match lower_extension(path).as_deref() {
-            Some("json") => serde_json::to_vec_pretty(self).map_err(|source| {
-                ConfigError::SerializeFile {
+            Some("json") => {
+                serde_json::to_vec_pretty(self).map_err(|source| ConfigError::SerializeFile {
                     path: path_text.clone(),
                     message: source.to_string(),
-                }
-            })?,
+                })?
+            }
             _ => serde_yaml::to_string(self)
                 .map_err(|source| ConfigError::SerializeFile {
                     path: path_text.clone(),
@@ -478,6 +531,30 @@ impl Config {
         if self.iterative_workers == 0 {
             self.iterative_workers = 7360;
         }
+        self.iterative_qname_minimize = false;
+        self.iterative_engine = self.iterative_engine.trim().to_ascii_lowercase();
+        if self.iterative_engine.is_empty() {
+            self.iterative_engine = "fused".to_owned();
+        }
+        match self.iterative_engine.as_str() {
+            "fused" | "evented" | "legacy" => {}
+            _ => return invalid("iterative engine must be fused, evented, or legacy"),
+        }
+        self.authority_profile = self.authority_profile.trim().to_ascii_lowercase();
+        if self.authority_profile.is_empty() {
+            self.authority_profile = "fast-bounded".to_owned();
+        }
+        match self.authority_profile.as_str() {
+            "fast-bounded" | "respectful" | "lab" => {}
+            _ => {
+                return invalid("authority profile must be fast-bounded, respectful, or lab");
+            }
+        }
+        self.apply_authority_profile_defaults();
+        if self.warm_cache_enabled && self.warm_cache_file.trim().is_empty() {
+            self.warm_cache_file = default_warm_cache_file();
+        }
+        self.prepare_authority_deny_ips()?;
         if self.iterative_timeout == Duration::ZERO {
             self.iterative_timeout = Duration::from_millis(200);
         }
@@ -538,6 +615,51 @@ impl Config {
         if self.resolve_mode != "iterative" {
             self.prepare_nameservers()?;
         }
+        Ok(())
+    }
+
+    fn apply_authority_profile_defaults(&mut self) {
+        let (ip_qps, ip_burst, ip_inflight) = match self.authority_profile.as_str() {
+            "respectful" => (50, 100, 32),
+            "lab" => (50_000, 100_000, 65_535),
+            _ => (5_000, 10_000, 2_048),
+        };
+        let (prefix_qps, prefix_burst, prefix_inflight) = match self.authority_profile.as_str() {
+            "respectful" => (200, 400, 128),
+            "lab" => (100_000, 200_000, 65_535),
+            _ => (25_000, 50_000, 8_192),
+        };
+        let (zone_qps, zone_burst, zone_inflight) = match self.authority_profile.as_str() {
+            "respectful" => (100, 200, 64),
+            "lab" => (100_000, 200_000, 65_535),
+            _ => (50_000, 100_000, 65_535),
+        };
+        fill_zero(&mut self.authority_ip_qps, ip_qps);
+        fill_zero(&mut self.authority_ip_burst, ip_burst);
+        fill_zero(&mut self.authority_ip_inflight, ip_inflight);
+        fill_zero(&mut self.authority_prefix_qps, prefix_qps);
+        fill_zero(&mut self.authority_prefix_burst, prefix_burst);
+        fill_zero(&mut self.authority_prefix_inflight, prefix_inflight);
+        fill_zero(&mut self.authority_zone_qps, zone_qps);
+        fill_zero(&mut self.authority_zone_burst, zone_burst);
+        fill_zero(&mut self.authority_zone_inflight, zone_inflight);
+    }
+
+    fn prepare_authority_deny_ips(&mut self) -> Result<(), ConfigError> {
+        let mut clean = Vec::with_capacity(self.authority_deny_ips.len());
+        for raw in &self.authority_deny_ips {
+            let value = raw.trim();
+            if value.is_empty() {
+                continue;
+            }
+            Ipv4Cidr::parse(value).map_err(|source| {
+                ConfigError::Invalid(format!("invalid authority CIDR blacklist entry: {source}"))
+            })?;
+            if !clean.iter().any(|existing| existing == value) {
+                clean.push(value.to_owned());
+            }
+        }
+        self.authority_deny_ips = clean;
         Ok(())
     }
 
@@ -634,6 +756,12 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))
 }
 
+fn fill_zero(target: &mut u32, fallback: u32) {
+    if *target == 0 {
+        *target = fallback;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,13 +780,27 @@ mod tests {
         let ips = config
             .prepare_nameservers()
             .expect("nameservers should normalize");
-        assert_eq!(ips, vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]);
+        assert_eq!(
+            ips,
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+        );
         assert_eq!(config.nameservers, vec!["1.1.1.1", "8.8.8.8"]);
     }
 
     #[test]
     fn default_iterative_workers_match_measured_throughput_profile() {
         assert_eq!(Config::default().iterative_workers, 7360);
+    }
+
+    #[test]
+    fn recursive_defaults_match_same_apex_profile() {
+        let config = Config::default();
+
+        assert_eq!(config.retry_timeout, Duration::from_millis(300));
+        assert_eq!(config.retries, 4);
+        assert_eq!(config.inflight_limit, 4096);
+        assert_eq!(config.poll_timeout_ms, 0);
+        assert!(!config.adaptive_traffic);
     }
 
     #[test]
@@ -682,5 +824,88 @@ mod tests {
     #[test]
     fn default_disables_iterative_address_coalescing_for_throughput() {
         assert!(!Config::default().iterative_addr_coalesce);
+    }
+
+    #[test]
+    fn defaults_to_fused_fast_bounded_iterative_engine_with_warm_cache() {
+        let config = Config::default();
+
+        assert_eq!(config.iterative_engine, "fused");
+        assert_eq!(config.authority_profile, "fast-bounded");
+        assert!(!config.iterative_qname_minimize);
+        assert!(config.warm_cache_enabled);
+        assert!(
+            config
+                .warm_cache_file
+                .ends_with("pugdns/iterative-warm-cache.json")
+        );
+        assert_eq!(config.authority_ip_qps, 5_000);
+        assert_eq!(config.authority_ip_burst, 10_000);
+        assert_eq!(config.authority_ip_inflight, 2_048);
+        assert_eq!(config.authority_prefix_qps, 25_000);
+        assert_eq!(config.authority_prefix_burst, 50_000);
+        assert_eq!(config.authority_prefix_inflight, 8_192);
+        assert_eq!(config.authority_zone_qps, 50_000);
+        assert_eq!(config.authority_zone_burst, 100_000);
+        assert_eq!(config.authority_zone_inflight, 65_535);
+    }
+
+    #[test]
+    fn validate_forces_qname_minimization_off() {
+        let mut config = Config {
+            iterative_qname_minimize: true,
+            ..Config::default()
+        };
+
+        config
+            .validate()
+            .expect("compatibility field should validate");
+
+        assert!(!config.iterative_qname_minimize);
+    }
+
+    #[test]
+    fn validates_iterative_engine_and_authority_profile() {
+        let mut config = Config {
+            iterative_engine: "EVENTED".to_owned(),
+            authority_profile: "LAB".to_owned(),
+            ..Config::default()
+        };
+
+        config
+            .validate()
+            .expect("known engine/profile should validate");
+        assert_eq!(config.iterative_engine, "evented");
+        assert_eq!(config.authority_profile, "lab");
+
+        let mut invalid = Config {
+            iterative_engine: "threads".to_owned(),
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn validates_authority_cidr_blacklist() {
+        let mut config = Config {
+            authority_deny_ips: vec![
+                " 192.0.2.0/24 ".to_owned(),
+                "192.0.2.0/24".to_owned(),
+                "198.51.100.53".to_owned(),
+            ],
+            ..Config::default()
+        };
+
+        config.validate().expect("valid CIDRs should validate");
+        assert_eq!(
+            config.authority_deny_ips,
+            vec!["192.0.2.0/24".to_owned(), "198.51.100.53".to_owned()]
+        );
+
+        let mut invalid = Config {
+            authority_deny_ips: vec!["not-a-cidr".to_owned()],
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 }

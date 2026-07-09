@@ -18,7 +18,7 @@ RUN cargo test && cargo build --release --bin pugdns && \
 
 FROM debian:trixie-slim
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
+    apt-get install -y --no-install-recommends ca-certificates iproute2 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /pugdns /usr/local/bin/pugdns

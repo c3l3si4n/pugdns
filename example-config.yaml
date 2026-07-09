@@ -11,15 +11,17 @@ nameservers:
     - 1.0.0.1
 domain: ""
 resolve_mode: recursive
-retry_timeout: 1s
-retries: 5
+retry_timeout: 300ms
+retries: 4
 iterative_workers: 3072
+iterative_engine: fused
+authority_profile: fast-bounded
 iterative_timeout: 250ms
-iterative_auth_timeout: 125ms
+iterative_auth_timeout: 800ms
 iterative_dynamic_auth_timeout: false
 iterative_cut_coalesce_wait: 0s
 iterative_max_depth: 32
-iterative_qname_minimize: true
+iterative_qname_minimize: false
 iterative_cname: stop
 iterative_authority_fanout: 6
 iterative_auth_authority_fanout: 5
@@ -33,16 +35,37 @@ iterative_addr_coalesce_wait: 10ms
 iterative_referral_immediate_servers: 3
 iterative_referral_address_timeout_fallback: true
 iterative_xdp_client_spin: 0s
+warm_cache_enabled: true
+warm_cache_file: ""
+authority_ip_qps: 5000
+authority_ip_burst: 10000
+authority_ip_inflight: 2048
+authority_prefix_qps: 25000
+authority_prefix_burst: 50000
+authority_prefix_inflight: 8192
+authority_zone_qps: 50000
+authority_zone_burst: 100000
+authority_zone_inflight: 65535
+authority_deny_ips:
+    - 45.83.248.0/24
+    - 45.83.249.0/24
+    - 45.83.250.0/24
+    - 45.83.251.0/24
+    - 185.136.96.0/24
+    - 185.136.97.0/24
+    - 185.136.98.0/24
+    - 185.136.99.0/24
+authority_deny_zones: []
 max_batch_size: 524288
-inflight_limit: 0
-poll_timeout_ms: 1
+inflight_limit: 4096
+poll_timeout_ms: 0
 tx_batch_adaptive: true
 tx_batch_min: 16
 tx_batch_start: 0
 tx_batch_max: 0
 tx_coalesce_duration: 0s
 tx_coalesce_min: 32
-adaptive_traffic: true
+adaptive_traffic: false
 adaptive_min_inflight: 8192
 adaptive_start_inflight: 0
 adaptive_max_inflight: 0

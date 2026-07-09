@@ -61,42 +61,60 @@ counter-level details.
 ## Usage
 
 ```
-Usage:
-  sudo ./pugdns -domains domains.txt -nameservers resolvers.txt [-interface eth0]
+pugdns 1.0.6
+Fast DNS scanner with AF_XDP packet I/O
 
-Fast defaults are enabled: iterative AF_XDP root-hint walking, JSON output,
-5 retries, 1s retry timeout, and the measured high-throughput Rust defaults.
+Usage: pugdns [OPTIONS]
 
-Common flags:
-  -resolve-mode <mode>  recursive or iterative. Iterative uses AF_XDP root-hint walking.
-  -iterative-cname <m>  Iterative CNAME handling: stop or chase. Default: stop.
-  -domains <file>       Domain list to query, one name per line.
-  -domain <name>        Query one domain instead of a file.
-  -nameservers <file>   Resolver list, one IPv4 resolver per line.
-  -interface <name>     Network interface. Auto-discovered when omitted.
-  -xdp-mode <mode>      generic, driver, or auto. Default: generic.
-  -doctor               Run setup, input, resolver, AF_XDP, and BPF checks.
-  -max-retries <n>      Maximum retries per domain. Default: 5.
-  -output <file>        Result file. Default: results.jsonl. Empty disables output.
-  -output-mode <mode>   json or names. Default: json.
-  -metrics-file <file>  Write JSON runtime metrics and throughput counters.
-  -summary <mode>       text, json, or none. Default: text.
-  -progress <mode>      auto, plain, or none. Default: auto.
-  -config <file>        Load YAML or JSON config.
-  -quiet                Suppress progress and routine logs.
-  --version             Show version information.
-  --generate-config <file>
-                        Write a complete YAML config with advanced tuning fields.
+Input:
+  -d, --domains <FILE>      Domain list, one name per line
+  -n, --nameservers <FILE>  Resolver list, one IPv4 address per line
+      --domain <NAME>       Scan one domain instead of a file
+  -c, --config <FILE>       Load YAML or JSON configuration
+
+Network:
+  -i, --interface <NAME>    Network interface; auto-detected when omitted
+      --xdp-mode <MODE>     XDP attach mode: generic, driver, or auto
+
+Scan:
+      --resolve-mode <MODE> recursive or iterative
+      --max-retries <N>     Retries per domain
+      --warm-cache-file <FILE>
+                            Persistent iterative resolver cache file
+
+Output:
+  -o, --output <FILE>       Result file; empty value disables output
+      --summary <MODE>      Final summary: text, json, or none
+      --progress <MODE>     Progress display: auto, plain, or none
+  -q, --quiet               Suppress progress and routine logs
+
+Setup:
+      --doctor              Check host setup without scanning
+      --generate-config <FILE>
+                            Write an example configuration file
 ```
 
 Advanced tuning fields remain available through YAML or JSON config files. Use
 `./pugdns --generate-config config.yaml` to start from the current defaults.
+
+Recursive mode defaults are tuned for the benchmarked many-subdomains-of-one-apex
+workload: 4096 in-flight queries, 4 retries, 300ms retry timeout, non-adaptive
+resolver selection, no RD bit, no EDNS, no input dedupe, 2048 AF_XDP frames, and
+one final retry pass for timed-out names. Set the corresponding config fields or
+`PUGDNS_RECURSIVE_*` / `PUGDNS_XDP_FRAME_COUNT` environment variables when a
+workflow needs different behavior.
 
 **Example Usage:**
 
 ```bash
 # Query domains using the benchmarked fast defaults.
 sudo ./pugdns -interface eth0 -domains domains.txt -nameservers resolvers.txt
+
+# Reuse iterative delegation and nameserver-address metadata across runs.
+sudo ./pugdns -interface eth0 -domains domains.txt --warm-cache-file ./pugdns-warm-cache.json
+
+# Avoid sending iterative authority traffic to blacklisted IP ranges.
+sudo ./pugdns -resolve-mode iterative -interface eth0 -domains domains.txt --blacklist-cidrs blocked-cidrs.txt
 
 # Capture runtime metrics while using the same defaults.
 sudo ./pugdns -interface eth0 -domains domains.txt -nameservers resolvers.txt -metrics-file metrics.json
@@ -117,13 +135,19 @@ configured resolver lists. It walks root/TLD/authoritative delegations directly,
 caches zone cuts and NS addresses, parses referrals and in-bailiwick glue, uses
 scored bounded authority fanout for each known zone cut, resolves no-glue NS
 addresses in parallel, batches AF_XDP authority fanout with a shared response
-channel, tracks sharded per-authority RTT/failure state, spreads equal-score
-authority ties by query name, and stops at CNAME answers by default before
+channel, applies per-authority-IP, per-/24, and per-zone send budgets, tracks
+sharded per-authority RTT/failure state, spreads equal-score authority ties by
+query name, and stops at CNAME answers by default before
 writing the same JSONL output format as recursive mode. Use `-iterative-cname
 chase` when the benchmark or workflow needs full CNAME target resolution. The
 iterative authority timeout defaults to `250ms`. Iterative tuning fields such
-as authority fanout, hedge delay, referral thresholds, and timing attribution
-are intentionally config-file settings instead of top-level CLI flags.
+as authority fanout, authority budgets, hedge delay, referral thresholds, and
+timing attribution are intentionally config-file settings instead of top-level
+CLI flags.
+
+`--blacklist-cidrs` reads one IPv4 address or CIDR range per line, with blank
+lines and `#` comments ignored. The same list can be configured permanently in
+`authority_deny_ips` inside YAML or JSON config files.
 
 ## Installing
 

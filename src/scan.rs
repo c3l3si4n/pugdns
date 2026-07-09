@@ -1,5 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -9,15 +11,24 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use hickory_proto::rr::RecordType;
 use thiserror::Error;
 
+#[cfg(test)]
+use std::sync::Mutex;
+
+use crate::authority_budget::{
+    AuthorityBudgetConfig, AuthorityBudgetMetrics, AuthorityBudgetSet, BudgetDecision,
+};
 use crate::config::Config;
 use crate::dnsmsg::normalize_dns_name;
 use crate::input::{DomainSource, InputError};
 use crate::output::{OutputError, ResultWriter, ResultWriterSender, WriterResult, WriterStats};
 use crate::report::{NetworkCounters, RunCounters};
+#[cfg(test)]
+use crate::resolver::EventedAuthorityHandle;
 use crate::resolver::{
-    EventedBlockingContinuation, EventedDnsQueryClient, EventedDomainScheduler,
-    EventedDomainSchedulerAction, EventedDomainState, EventedQueryCompletion, FastHashSet,
-    IterativeResolver, IterativeSnapshot, ResolveError, ResolveOutcome,
+    EventedAuthorityRequest, EventedBlockingContinuation, EventedDnsQueryClient,
+    EventedDomainDeferredAction, EventedDomainScheduler, EventedDomainSchedulerAction,
+    EventedDomainState, EventedQueryCompletion, FastHashSet, IterativeResolver, IterativeSnapshot,
+    ResolveError, ResolveOutcome, ServerBatch,
 };
 
 const JOB_QUEUE_CAPACITY: usize = 8192;
@@ -28,9 +39,11 @@ const EVENTED_COMPLETION_DRAIN_LIMIT: usize = 4096;
 const EVENTED_EMPTY_POLLS_BEFORE_YIELD: usize = 64;
 const EVENTED_EMPTY_POLLS_BEFORE_SLEEP: usize = 1024;
 const EVENTED_IDLE_SLEEP: Duration = Duration::from_micros(50);
+const FUSED_TAIL_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+const FUSED_BUDGET_DELAY_BACKLOG_MULTIPLIER: usize = 8;
 const MAX_EVENTED_INFLIGHT_LIMIT: usize = 65_536;
-const EVENTED_FALLBACK_WORKERS_PER_CPU: usize = 256;
-const MAX_EVENTED_FALLBACK_WORKERS: usize = 4096;
+const EVENTED_FALLBACK_WORKERS_PER_CPU: usize = 32;
+const MAX_EVENTED_FALLBACK_WORKERS: usize = 512;
 
 /// Scan result returned by a pugdns run.
 #[derive(Debug, Clone)]
@@ -84,6 +97,7 @@ pub fn run_iterative_scan_with_resolver(
     total_domains: usize,
     resolver: Arc<IterativeResolver>,
 ) -> Result<ScanResult, ScanError> {
+    resolver.start_background_address_workers();
     let output_disabled = config.output_file.is_empty() && config.skip_codes.is_empty();
     let writer = if output_disabled {
         None
@@ -96,6 +110,12 @@ pub fn run_iterative_scan_with_resolver(
     let visited_capacity = config.iterative_max_depth.saturating_add(16);
 
     let mut handles = Vec::with_capacity(worker_count);
+    let mut progress = ProgressReporter::start(
+        config,
+        total_domains,
+        "iterative-legacy",
+        worker_count as u64,
+    );
     for worker_index in 0..worker_count {
         let job_rx = job_rx.clone();
         let writer_sender = writer_sender.clone();
@@ -160,6 +180,17 @@ pub fn run_iterative_scan_with_resolver(
         })
     };
     drop(job_tx);
+    progress.tick(ProgressSnapshot {
+        processed: 0,
+        successful: 0,
+        failed: 0,
+        queued: 0,
+        active: JOB_QUEUE_CAPACITY as u64,
+        fallback: 0,
+        budget_waiting: 0,
+        tx_packets: 0,
+        rx_packets: 0,
+    });
 
     let mut counters = RunCounters {
         input: total_domains,
@@ -171,8 +202,10 @@ pub fn run_iterative_scan_with_resolver(
         let stats = handle.join().map_err(|_| ScanError::WorkerPanic)?;
         stats.merge_into(&mut counters, &mut network);
     }
+    progress.finish(ProgressSnapshot::from_run_counters(
+        &counters, &network, 0, 0, 0, 0,
+    ));
     resolver.stop_background_address_workers();
-    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
@@ -221,6 +254,7 @@ pub fn run_evented_iterative_scan_with_resolver<C>(
 where
     C: EventedDnsQueryClient + ?Sized,
 {
+    resolver.start_background_address_workers();
     let mut queue = VecDeque::with_capacity(total_domains.min(1_000_000));
     let mut seen = fast_hashset_with_capacity(total_domains.min(1_000_000));
     let feed_result = source.for_each(|domain| {
@@ -267,17 +301,26 @@ where
     counters.unique.store(queue.len() as u64, Ordering::Relaxed);
     let mut network = NetworkCounters::default();
     let window = evented_inflight_limit(config);
+    let mut progress =
+        ProgressReporter::start(config, total_domains, "iterative-evented", window as u64);
     let mut scheduler = EventedDomainScheduler::with_capacity(window);
-    let mut domains =
-        HashMap::<u64, String, ahash::RandomState>::with_capacity_and_hasher(
-            window,
-            ahash::RandomState::new(),
-        );
+    let mut domains = HashMap::<u64, String, ahash::RandomState>::with_capacity_and_hasher(
+        window,
+        ahash::RandomState::new(),
+    );
     let mut completions = Vec::with_capacity(EVENTED_COMPLETION_DRAIN_LIMIT);
     let mut empty_polls = 0usize;
     let mut pending_fallbacks = 0usize;
 
     while !queue.is_empty() || !scheduler.is_empty() || pending_fallbacks > 0 {
+        progress.tick(ProgressSnapshot::from_atomic(
+            &counters,
+            &network,
+            queue.len() as u64,
+            scheduler.len() as u64,
+            pending_fallbacks as u64,
+            0,
+        ));
         drain_blocking_fallback_results(
             &fallback_result_rx,
             &writer_sender,
@@ -345,13 +388,20 @@ where
             &mut pending_fallbacks,
         );
     }
+    progress.finish(ProgressSnapshot::from_atomic(
+        &counters,
+        &network,
+        queue.len() as u64,
+        scheduler.len() as u64,
+        pending_fallbacks as u64,
+        0,
+    ));
 
     resolver.stop_background_address_workers();
     drop(fallback_tx);
     for handle in fallback_handles {
         handle.join().map_err(|_| ScanError::WorkerPanic)?;
     }
-    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
@@ -372,15 +422,995 @@ where
     })
 }
 
-fn write_discovered_ns_records(
+/// Run iterative scanning with a fused coordinator-style event loop.
+///
+/// This path keeps evented AF_XDP completions, domain scheduling, and inline
+/// continuation fallback in the scanner thread. It does not spawn the blocking
+/// fallback worker pool used by the rollback evented engine.
+///
+/// # Arguments
+///
+/// * `config` - Runtime configuration.
+/// * `source` - Domain source.
+/// * `total_domains` - Input domain count for metrics.
+/// * `resolver` - Iterative resolver used for cache state and inline fallback.
+/// * `client` - Evented DNS transport drained by the scanner.
+///
+/// # Returns
+///
+/// Scan counters and writer stats.
+///
+/// # Errors
+///
+/// Returns `ScanError` for input, output, or resolver failures.
+pub fn run_fused_iterative_scan_with_resolver<C>(
+    config: &mut Config,
+    source: DomainSource,
+    total_domains: usize,
+    resolver: Arc<IterativeResolver>,
+    client: &C,
+) -> Result<ScanResult, ScanError>
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    resolver.start_background_address_workers();
+    let domains = collect_unique_domains(source, total_domains)?;
+    let domains = if fused_suffix_round_robin_enabled() {
+        round_robin_by_scheduling_suffix(domains)
+    } else {
+        domains
+    };
+    let mut queue = VecDeque::from(domains);
+
+    let output_disabled = config.output_file.is_empty() && config.skip_codes.is_empty();
+    let writer = if output_disabled {
+        None
+    } else {
+        Some(ResultWriter::start(config)?)
+    };
+    let writer_sender = writer.as_ref().and_then(ResultWriter::sender);
+    let (fallback_tx, fallback_rx) = unbounded::<BlockingFallbackJob>();
+    let (fallback_result_tx, fallback_result_rx) = unbounded::<BlockingFallbackResult>();
+    let fallback_handles = start_blocking_fallback_workers(
+        Arc::clone(&resolver),
+        evented_fallback_worker_count(config),
+        config.iterative_max_depth.saturating_add(16),
+        fallback_rx,
+        fallback_result_tx,
+    )?;
+    let counters = AtomicCounters::default();
+    counters.unique.store(queue.len() as u64, Ordering::Relaxed);
+    let mut network = NetworkCounters::default();
+    let window = fused_domain_window(config);
+    let mut progress =
+        ProgressReporter::start(config, total_domains, "iterative-fused", window as u64);
+    let mut scheduler = EventedDomainScheduler::with_capacity(window);
+    let mut domains = HashMap::<u64, String, ahash::RandomState>::with_capacity_and_hasher(
+        window,
+        ahash::RandomState::new(),
+    );
+    let mut authority_budgets = FusedAuthorityBudgets::new(config);
+    let max_budget_delays = fused_budget_delay_backlog(window);
+    let mut budget_delays = BinaryHeap::<FusedBudgetDelay>::with_capacity(max_budget_delays);
+    let mut budget_delay_order = 0u64;
+    let mut completions = Vec::with_capacity(EVENTED_COMPLETION_DRAIN_LIMIT);
+    let mut empty_polls = 0usize;
+    let mut pending_fallbacks = 0usize;
+    let mut loops = 0u64;
+    let mut admitted = 0u64;
+    let mut blocking_resumes = 0u64;
+    let inline_restarts = 0u64;
+    let mut last_processed = 0u64;
+    let mut last_processed_at = Instant::now();
+
+    while !queue.is_empty()
+        || !scheduler.is_empty()
+        || !budget_delays.is_empty()
+        || pending_fallbacks > 0
+    {
+        loops = loops.saturating_add(1);
+        drain_blocking_fallback_results(
+            &fallback_result_rx,
+            &writer_sender,
+            &counters,
+            &mut network,
+            &mut pending_fallbacks,
+        );
+        let processed = counters.processed.load(Ordering::Relaxed);
+        if processed != last_processed {
+            last_processed = processed;
+            last_processed_at = Instant::now();
+        }
+        submit_ready_fused_budget_delays(
+            &resolver,
+            client,
+            &mut scheduler,
+            &mut domains,
+            &mut authority_budgets,
+            &mut budget_delays,
+            &mut budget_delay_order,
+            &counters,
+            window,
+        );
+        while scheduler.len() < window && budget_delays.len() < max_budget_delays {
+            let Some(fqdn) = queue.pop_front() else {
+                break;
+            };
+            submit_fused_domain(
+                &resolver,
+                client,
+                &mut scheduler,
+                &mut domains,
+                &mut authority_budgets,
+                &mut budget_delays,
+                &mut budget_delay_order,
+                &counters,
+                fqdn,
+            );
+            admitted = admitted.saturating_add(1);
+        }
+        progress.tick(ProgressSnapshot::from_atomic(
+            &counters,
+            &network,
+            queue.len() as u64,
+            scheduler.len() as u64,
+            pending_fallbacks as u64,
+            budget_delays.len() as u64,
+        ));
+
+        completions.clear();
+        drain_evented_client(client, &mut completions, EVENTED_COMPLETION_DRAIN_LIMIT);
+        if completions.is_empty() {
+            let expired = expire_fused_domains(
+                &resolver,
+                client,
+                &mut scheduler,
+                &mut domains,
+                &mut authority_budgets,
+                &mut budget_delays,
+                &mut budget_delay_order,
+                &writer_sender,
+                &counters,
+                &mut network,
+                &fallback_tx,
+                &mut pending_fallbacks,
+                &mut blocking_resumes,
+            );
+            if expired == 0
+                && queue.is_empty()
+                && pending_fallbacks == 0
+                && !scheduler.is_empty()
+                && last_processed_at.elapsed() >= FUSED_TAIL_STALL_TIMEOUT
+            {
+                force_timeout_fused_tail(
+                    &resolver,
+                    &mut scheduler,
+                    &mut domains,
+                    &mut authority_budgets,
+                    &counters,
+                    &mut last_processed,
+                    &mut last_processed_at,
+                );
+            } else if expired == 0 && scheduler.is_empty() && pending_fallbacks == 0 {
+                wait_for_fused_budget_delay(&budget_delays);
+            } else if expired == 0 && (!scheduler.is_empty() || pending_fallbacks > 0) {
+                wait_for_evented_completion(&mut empty_polls);
+            }
+            continue;
+        }
+        empty_polls = 0;
+
+        for completion in completions.drain(..) {
+            complete_fused_domain(
+                &resolver,
+                client,
+                &mut scheduler,
+                &mut domains,
+                &mut authority_budgets,
+                &mut budget_delays,
+                &mut budget_delay_order,
+                &writer_sender,
+                &counters,
+                &mut network,
+                &fallback_tx,
+                &mut pending_fallbacks,
+                &mut blocking_resumes,
+                completion,
+            );
+        }
+        expire_fused_domains(
+            &resolver,
+            client,
+            &mut scheduler,
+            &mut domains,
+            &mut authority_budgets,
+            &mut budget_delays,
+            &mut budget_delay_order,
+            &writer_sender,
+            &counters,
+            &mut network,
+            &fallback_tx,
+            &mut pending_fallbacks,
+            &mut blocking_resumes,
+        );
+    }
+    progress.finish(ProgressSnapshot::from_atomic(
+        &counters,
+        &network,
+        queue.len() as u64,
+        scheduler.len() as u64,
+        pending_fallbacks as u64,
+        budget_delays.len() as u64,
+    ));
+
+    resolver.stop_background_address_workers();
+    drop(fallback_tx);
+    for handle in fallback_handles {
+        handle.join().map_err(|_| ScanError::WorkerPanic)?;
+    }
+    drop(writer_sender);
+    let writer_stats = if let Some(writer) = writer {
+        writer.finish()?
+    } else {
+        WriterStats {
+            saved: counters.successful.load(Ordering::Relaxed),
+            ns_saved: 0,
+            skipped: 0,
+            errors: 0,
+        }
+    };
+    let mut iterative = resolver.snapshot();
+    iterative.fused_loop_iterations = loops;
+    iterative.fused_domains_admitted = admitted;
+    iterative.fused_blocking_resumes = blocking_resumes;
+    iterative.fused_inline_restarts = inline_restarts;
+    let budget_metrics = authority_budgets.metrics();
+    iterative.authority_budget_admitted = budget_metrics.admitted;
+    iterative.authority_budget_delayed = budget_metrics.delayed;
+    iterative.authority_budget_denied = budget_metrics.denied;
+    iterative.authority_budget_ip_in_flight_high_water = budget_metrics.ip_in_flight_high_water;
+    iterative.authority_budget_prefix_in_flight_high_water =
+        budget_metrics.prefix_in_flight_high_water;
+    iterative.authority_budget_zone_in_flight_high_water = budget_metrics.zone_in_flight_high_water;
+
+    Ok(ScanResult {
+        counters: counters.snapshot(total_domains),
+        network,
+        writer: writer_stats,
+        iterative,
+    })
+}
+
+struct ProgressReporter {
+    enabled: bool,
+    verbose: bool,
+    label: &'static str,
+    total: u64,
+    window: u64,
+    started: Instant,
+    interval: Duration,
+    next_due: Instant,
+    last_at: Instant,
+    last_processed: u64,
+    last_changed_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProgressSnapshot {
+    processed: u64,
+    successful: u64,
+    failed: u64,
+    queued: u64,
+    active: u64,
+    fallback: u64,
+    budget_waiting: u64,
+    tx_packets: u64,
+    rx_packets: u64,
+}
+
+impl ProgressSnapshot {
+    fn from_atomic(
+        counters: &AtomicCounters,
+        network: &NetworkCounters,
+        queued: u64,
+        active: u64,
+        fallback: u64,
+        budget_waiting: u64,
+    ) -> Self {
+        Self {
+            processed: counters.processed.load(Ordering::Relaxed),
+            successful: counters.successful.load(Ordering::Relaxed),
+            failed: counters.failed.load(Ordering::Relaxed),
+            queued,
+            active,
+            fallback,
+            budget_waiting,
+            tx_packets: network.tx_packets,
+            rx_packets: network.rx_packets,
+        }
+    }
+
+    fn from_run_counters(
+        counters: &RunCounters,
+        network: &NetworkCounters,
+        queued: u64,
+        active: u64,
+        fallback: u64,
+        budget_waiting: u64,
+    ) -> Self {
+        Self {
+            processed: counters.processed,
+            successful: counters.successful,
+            failed: counters.failed,
+            queued,
+            active,
+            fallback,
+            budget_waiting,
+            tx_packets: network.tx_packets,
+            rx_packets: network.rx_packets,
+        }
+    }
+}
+
+impl ProgressReporter {
+    fn start(config: &Config, total_domains: usize, label: &'static str, window: u64) -> Self {
+        let enabled = !config.quiet && config.progress != "none";
+        let interval = progress_interval(&config.stats_interval);
+        let now = Instant::now();
+        let reporter = Self {
+            enabled,
+            verbose: config.verbose,
+            label,
+            total: total_domains as u64,
+            window,
+            started: now,
+            interval,
+            next_due: now + interval,
+            last_at: now,
+            last_processed: 0,
+            last_changed_at: now,
+        };
+        if reporter.enabled {
+            eprintln!("Scanning {total_domains} domains using {label} mode...");
+            if reporter.verbose {
+                eprintln!(
+                    "Progress details: window={} interval={}",
+                    window,
+                    HumanDuration(interval),
+                );
+            }
+        }
+        reporter
+    }
+
+    fn tick(&mut self, snapshot: ProgressSnapshot) {
+        if !self.enabled || Instant::now() < self.next_due {
+            return;
+        }
+        let now = Instant::now();
+        self.emit("progress", snapshot, now);
+        self.next_due = now + self.interval;
+        self.last_at = now;
+        if snapshot.processed != self.last_processed {
+            self.last_changed_at = now;
+        }
+        self.last_processed = snapshot.processed;
+    }
+
+    fn finish(&mut self, snapshot: ProgressSnapshot) {
+        if self.enabled {
+            let now = Instant::now();
+            self.emit("complete", snapshot, now);
+            self.next_due = now + self.interval;
+            self.last_at = now;
+            if snapshot.processed != self.last_processed {
+                self.last_changed_at = now;
+            }
+            self.last_processed = snapshot.processed;
+        }
+    }
+
+    fn emit(&self, phase: &'static str, snapshot: ProgressSnapshot, now: Instant) {
+        let elapsed = now.duration_since(self.started).as_secs_f64().max(0.001);
+        let recent_elapsed = now.duration_since(self.last_at).as_secs_f64().max(0.001);
+        let recent_processed = snapshot.processed.saturating_sub(self.last_processed);
+        let total_rate = snapshot.processed as f64 / elapsed;
+        let recent_rate = recent_processed as f64 / recent_elapsed;
+        let pending = snapshot
+            .active
+            .saturating_add(snapshot.fallback)
+            .saturating_add(snapshot.budget_waiting);
+        let idle_for = if recent_processed == 0 && pending > 0 {
+            now.duration_since(self.last_changed_at)
+        } else {
+            Duration::ZERO
+        };
+        let percent = if self.total == 0 {
+            100.0
+        } else {
+            (snapshot.processed as f64 * 100.0 / self.total as f64).min(100.0)
+        };
+        eprintln!(
+            "{}: {}/{} ({:.1}%) · {:.0}/s · ok {} · failed {} · elapsed {}",
+            if phase == "complete" {
+                "Complete"
+            } else {
+                "Progress"
+            },
+            snapshot.processed,
+            self.total,
+            percent,
+            total_rate,
+            snapshot.successful,
+            snapshot.failed,
+            HumanDuration(now.duration_since(self.started)),
+        );
+        if self.verbose {
+            eprintln!(
+                "Details: engine={} recent={:.0}/s queued={} pending={} active={} fallback={} budget_waiting={} window={} tx={} rx={} idle_for={}",
+                self.label,
+                recent_rate,
+                snapshot.queued,
+                pending,
+                snapshot.active,
+                snapshot.fallback,
+                snapshot.budget_waiting,
+                self.window,
+                snapshot.tx_packets,
+                snapshot.rx_packets,
+                HumanDuration(idle_for),
+            );
+        }
+    }
+}
+
+fn progress_interval(value: &str) -> Duration {
+    humantime::parse_duration(value)
+        .ok()
+        .filter(|duration| *duration > Duration::ZERO)
+        .unwrap_or_else(|| Duration::from_secs(2))
+}
+
+struct HumanDuration(Duration);
+
+impl fmt::Display for HumanDuration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        humantime::format_duration(self.0).fmt(formatter)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BudgetLease {
+    servers: ServerBatch,
+    zone: String,
+}
+
+#[derive(Debug)]
+struct FusedAuthorityBudgets {
+    budgets: AuthorityBudgetSet,
+    leases: HashMap<u64, BudgetLease, ahash::RandomState>,
+}
+
+#[derive(Debug)]
+enum FusedBudgetAdmission {
+    Admitted(BudgetLease),
+    Delayed(Duration),
+    Denied,
+}
+
+impl FusedAuthorityBudgets {
+    fn new(config: &Config) -> Self {
+        Self {
+            budgets: AuthorityBudgetSet::new(
+                AuthorityBudgetConfig::from_config(config),
+                Instant::now(),
+            ),
+            leases: HashMap::with_hasher(ahash::RandomState::new()),
+        }
+    }
+
+    fn admit(&mut self, request: &EventedAuthorityRequest, now: Instant) -> FusedBudgetAdmission {
+        let zone = request.cut_name();
+        let requested = request.authority_servers().len();
+        let minimum_partial = requested.min(2);
+        let mut admitted = ServerBatch::new();
+        let mut delay = Duration::ZERO;
+        let mut denied = 0usize;
+        for server in request.authority_servers() {
+            match self.budgets.admit(*server, zone, now) {
+                BudgetDecision::Admitted => admitted.push(*server),
+                BudgetDecision::Denied => {
+                    denied = denied.saturating_add(1);
+                }
+                BudgetDecision::Delayed(next_delay) => {
+                    delay = delay.max(next_delay);
+                }
+            }
+        }
+        if !admitted.is_empty() && (delay == Duration::ZERO || admitted.len() >= minimum_partial) {
+            return FusedBudgetAdmission::Admitted(BudgetLease {
+                servers: admitted,
+                zone: zone.to_owned(),
+            });
+        }
+        if delay > Duration::ZERO {
+            self.cancel_servers(&admitted, zone);
+            return FusedBudgetAdmission::Delayed(delay);
+        }
+        if !admitted.is_empty() {
+            return FusedBudgetAdmission::Admitted(BudgetLease {
+                servers: admitted,
+                zone: zone.to_owned(),
+            });
+        }
+        if denied > 0 {
+            return FusedBudgetAdmission::Denied;
+        }
+        FusedBudgetAdmission::Admitted(BudgetLease {
+            servers: admitted,
+            zone: zone.to_owned(),
+        })
+    }
+
+    fn track(&mut self, sequence: u64, lease: BudgetLease) {
+        self.leases.insert(sequence, lease);
+    }
+
+    fn release_sequence(&mut self, sequence: u64) {
+        if let Some(lease) = self.leases.remove(&sequence) {
+            self.release_lease(&lease);
+        }
+    }
+
+    fn release_lease(&mut self, lease: &BudgetLease) {
+        self.release_servers(&lease.servers, &lease.zone);
+    }
+
+    fn cancel_lease(&mut self, lease: &BudgetLease) {
+        self.cancel_servers(&lease.servers, &lease.zone);
+    }
+
+    fn metrics(&self) -> AuthorityBudgetMetrics {
+        self.budgets.metrics()
+    }
+
+    fn release_servers(&mut self, servers: &ServerBatch, zone: &str) {
+        for server in servers {
+            self.budgets.release(*server, zone);
+        }
+    }
+
+    fn cancel_servers(&mut self, servers: &ServerBatch, zone: &str) {
+        for server in servers {
+            self.budgets.cancel(*server, zone);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FusedBudgetDelay {
+    fqdn: String,
+    state: EventedDomainState,
+    ready_at: Instant,
+    order: u64,
+    origin: FusedSubmitOrigin,
+}
+
+impl PartialEq for FusedBudgetDelay {
+    fn eq(&self, other: &Self) -> bool {
+        self.ready_at == other.ready_at && self.order == other.order
+    }
+}
+
+impl Eq for FusedBudgetDelay {}
+
+impl PartialOrd for FusedBudgetDelay {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FusedBudgetDelay {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .ready_at
+            .cmp(&self.ready_at)
+            .then_with(|| other.order.cmp(&self.order))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FusedSubmitOrigin {
+    Initial,
+    Continuation,
+}
+
+#[cfg(test)]
+struct BudgetedEventedClient<'a, C>
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    inner: &'a C,
+    budgets: Mutex<AuthorityBudgetSet>,
+    pending: Mutex<HashMap<u64, BudgetLease, ahash::RandomState>>,
+    ready: Mutex<VecDeque<EventedQueryCompletion>>,
+}
+
+#[cfg(test)]
+impl<'a, C> BudgetedEventedClient<'a, C>
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    fn new(inner: &'a C, config: AuthorityBudgetConfig) -> Self {
+        Self {
+            inner,
+            budgets: Mutex::new(AuthorityBudgetSet::new(config, Instant::now())),
+            pending: Mutex::new(HashMap::with_hasher(ahash::RandomState::new())),
+            ready: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn submit_budgeted(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+        edns_enabled: bool,
+    ) -> Result<EventedAuthorityHandle, ResolveError> {
+        self.admit_servers(&servers, qname)?;
+        let result = if edns_enabled {
+            self.inner.submit_many_normalized_owned_with_timeout(
+                servers.clone(),
+                qname,
+                qtype,
+                recursion_desired,
+                timeout,
+            )
+        } else {
+            self.inner.submit_many_normalized_owned_plain_with_timeout(
+                servers.clone(),
+                qname,
+                qtype,
+                recursion_desired,
+                timeout,
+            )
+        };
+        match result {
+            Ok(handle) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        handle.sequence(),
+                        BudgetLease {
+                            servers,
+                            zone: qname.to_owned(),
+                        },
+                    );
+                Ok(handle)
+            }
+            Err(source) => {
+                self.cancel_servers(&servers, qname);
+                Err(source)
+            }
+        }
+    }
+
+    fn admit_servers(&self, servers: &ServerBatch, zone: &str) -> Result<(), ResolveError> {
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let mut admitted = ServerBatch::new();
+        let mut next_index = 0usize;
+        loop {
+            let mut delay = Duration::ZERO;
+            {
+                let mut budgets = self
+                    .budgets
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = Instant::now();
+                for server in servers.iter().skip(next_index) {
+                    match budgets.admit(*server, zone, now) {
+                        BudgetDecision::Admitted => {
+                            admitted.push(*server);
+                            next_index = next_index.saturating_add(1);
+                        }
+                        BudgetDecision::Denied => {
+                            for released in &admitted {
+                                budgets.cancel(*released, zone);
+                            }
+                            return Err(ResolveError::NoAuthorities(zone.to_owned()));
+                        }
+                        BudgetDecision::Delayed(next_delay) => {
+                            delay = delay.max(next_delay);
+                            break;
+                        }
+                    }
+                }
+                if next_index == servers.len() {
+                    return Ok(());
+                }
+            }
+            if self.drain_inner_completions(EVENTED_COMPLETION_DRAIN_LIMIT) == 0 {
+                thread::sleep(delay.min(Duration::from_millis(1)));
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
+
+    fn release_servers(&self, servers: &ServerBatch, zone: &str) {
+        let mut budgets = self
+            .budgets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for server in servers {
+            budgets.release(*server, zone);
+        }
+    }
+
+    fn cancel_servers(&self, servers: &ServerBatch, zone: &str) {
+        let mut budgets = self
+            .budgets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for server in servers {
+            budgets.cancel(*server, zone);
+        }
+    }
+
+    fn release_sequence(&self, sequence: u64) {
+        let lease = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&sequence);
+        if let Some(lease) = lease {
+            self.release_servers(&lease.servers, &lease.zone);
+        }
+    }
+
+    fn drain_inner_completions(&self, limit: usize) -> usize {
+        let mut ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start_len = ready.len();
+        for _ in 0..limit {
+            let Some(completion) = self.inner.try_recv_evented() else {
+                break;
+            };
+            self.release_sequence(completion.sequence);
+            ready.push_back(completion);
+        }
+        ready.len() - start_len
+    }
+}
+
+#[cfg(test)]
+impl<C> EventedDnsQueryClient for BudgetedEventedClient<'_, C>
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    fn submit_many_normalized_owned_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<EventedAuthorityHandle, ResolveError> {
+        self.submit_budgeted(servers, qname, qtype, recursion_desired, timeout, true)
+    }
+
+    fn submit_many_normalized_owned_plain_with_timeout(
+        &self,
+        servers: ServerBatch,
+        qname: &str,
+        qtype: RecordType,
+        recursion_desired: bool,
+        timeout: Duration,
+    ) -> Result<EventedAuthorityHandle, ResolveError> {
+        self.submit_budgeted(servers, qname, qtype, recursion_desired, timeout, false)
+    }
+
+    fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+        if let Some(completion) = self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+        {
+            return Some(completion);
+        }
+        let completion = self.inner.try_recv_evented()?;
+        self.release_sequence(completion.sequence);
+        Some(completion)
+    }
+}
+
+fn drain_evented_client<C>(
+    client: &C,
+    completions: &mut Vec<EventedQueryCompletion>,
+    limit: usize,
+) -> usize
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let start_len = completions.len();
+    for _ in 0..limit {
+        let Some(completion) = client.try_recv_evented() else {
+            break;
+        };
+        completions.push(completion);
+    }
+    completions.len() - start_len
+}
+
+#[expect(clippy::too_many_arguments)]
+fn submit_ready_fused_budget_delays<C>(
     resolver: &IterativeResolver,
-    writer_sender: &Option<ResultWriterSender>,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    counters: &AtomicCounters,
+    window: usize,
+) where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let now = Instant::now();
+    while scheduler.len() < window {
+        if budget_delays
+            .peek()
+            .is_none_or(|delayed| delayed.ready_at > now)
+        {
+            break;
+        }
+        let mut delayed = budget_delays
+            .pop()
+            .expect("budget delay was present after peek");
+        if let Err(source) = delayed.state.refresh_current_request(resolver) {
+            handle_fused_submit_error(counters, delayed.origin, &source);
+            continue;
+        }
+        submit_fused_state(
+            resolver,
+            client,
+            scheduler,
+            domains,
+            authority_budgets,
+            budget_delays,
+            budget_delay_order,
+            counters,
+            delayed.fqdn,
+            delayed.state,
+            delayed.origin,
+        );
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn submit_fused_domain<C>(
+    resolver: &IterativeResolver,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    counters: &AtomicCounters,
+    fqdn: String,
+) where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let state = match EventedDomainState::start(resolver, &fqdn, RecordType::A) {
+        Ok(state) => state,
+        Err(source) => {
+            record_failure(counters, &source);
+            return;
+        }
+    };
+    submit_fused_state(
+        resolver,
+        client,
+        scheduler,
+        domains,
+        authority_budgets,
+        budget_delays,
+        budget_delay_order,
+        counters,
+        fqdn,
+        state,
+        FusedSubmitOrigin::Initial,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn submit_fused_state<C>(
+    resolver: &IterativeResolver,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    counters: &AtomicCounters,
+    fqdn: String,
+    mut state: EventedDomainState,
+    origin: FusedSubmitOrigin,
+) where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    if let Err(source) = state.prepare_current_request_for_submit(resolver) {
+        handle_fused_submit_error(counters, origin, &source);
+        return;
+    }
+    let request = state.current_request();
+    let original_server_count = request.authority_servers().len();
+    let cut_name = request.cut_name().to_owned();
+    let lease = match authority_budgets.admit(request, Instant::now()) {
+        FusedBudgetAdmission::Admitted(lease) => lease,
+        FusedBudgetAdmission::Delayed(delay) => {
+            let order = *budget_delay_order;
+            *budget_delay_order = order.wrapping_add(1);
+            budget_delays.push(FusedBudgetDelay {
+                fqdn,
+                state,
+                ready_at: Instant::now() + delay.max(Duration::from_micros(1)),
+                order,
+                origin,
+            });
+            return;
+        }
+        FusedBudgetAdmission::Denied => {
+            let source = ResolveError::NoAuthorities(cut_name);
+            handle_fused_submit_error(counters, origin, &source);
+            return;
+        }
+    };
+    if lease.servers.len() != original_server_count {
+        state.restrict_current_request_servers(lease.servers.clone());
+    }
+
+    match scheduler.submit(resolver, client, state) {
+        Ok(handle) => {
+            authority_budgets.track(handle.sequence(), lease);
+            domains.insert(handle.sequence(), fqdn);
+        }
+        Err(source) => {
+            authority_budgets.cancel_lease(&lease);
+            handle_fused_submit_error(counters, origin, &source);
+        }
+    }
+}
+
+fn handle_fused_submit_error(
+    counters: &AtomicCounters,
+    origin: FusedSubmitOrigin,
+    source: &ResolveError,
 ) {
-    let Some(writer_sender) = writer_sender else {
+    match origin {
+        FusedSubmitOrigin::Initial => record_failure(counters, source),
+        FusedSubmitOrigin::Continuation => record_failure(counters, source),
+    }
+}
+
+fn wait_for_fused_budget_delay(budget_delays: &BinaryHeap<FusedBudgetDelay>) {
+    let Some(next_ready) = budget_delays.peek().map(|delayed| delayed.ready_at) else {
+        thread::yield_now();
         return;
     };
-    for record in resolver.discovered_ns_records() {
-        let _ = writer_sender.send_discovered_ns(record);
+    let wait = next_ready.saturating_duration_since(Instant::now());
+    if wait == Duration::ZERO {
+        thread::yield_now();
+    } else {
+        thread::sleep(wait.min(Duration::from_millis(1)));
     }
 }
 
@@ -484,6 +1514,172 @@ fn handle_evented_scheduler_action(
             );
         }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn complete_fused_domain<C>(
+    resolver: &IterativeResolver,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    writer_sender: &Option<ResultWriterSender>,
+    counters: &AtomicCounters,
+    network: &mut NetworkCounters,
+    fallback_tx: &Sender<BlockingFallbackJob>,
+    pending_fallbacks: &mut usize,
+    blocking_resumes: &mut u64,
+    completion: EventedQueryCompletion,
+) where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let sequence = completion.sequence;
+    authority_budgets.release_sequence(sequence);
+    let Some(action) = scheduler.complete_deferred(resolver, completion) else {
+        return;
+    };
+    handle_fused_deferred_action(
+        resolver,
+        client,
+        scheduler,
+        fallback_tx,
+        domains,
+        authority_budgets,
+        budget_delays,
+        budget_delay_order,
+        writer_sender,
+        counters,
+        network,
+        pending_fallbacks,
+        blocking_resumes,
+        sequence,
+        action,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn handle_fused_deferred_action<C>(
+    resolver: &IterativeResolver,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    fallback_tx: &Sender<BlockingFallbackJob>,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    writer_sender: &Option<ResultWriterSender>,
+    counters: &AtomicCounters,
+    network: &mut NetworkCounters,
+    pending_fallbacks: &mut usize,
+    blocking_resumes: &mut u64,
+    sequence: u64,
+    action: Result<EventedDomainDeferredAction, ResolveError>,
+) where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let Some(fqdn) = domains.remove(&sequence) else {
+        return;
+    };
+    match action {
+        Ok(EventedDomainDeferredAction::Complete(outcome)) => {
+            record_success(counters, network, writer_sender, fqdn, outcome);
+        }
+        Ok(EventedDomainDeferredAction::Ready(state)) => {
+            submit_fused_state(
+                resolver,
+                client,
+                scheduler,
+                domains,
+                authority_budgets,
+                budget_delays,
+                budget_delay_order,
+                counters,
+                fqdn,
+                state,
+                FusedSubmitOrigin::Continuation,
+            );
+        }
+        Ok(EventedDomainDeferredAction::NeedsBlockingResolver(continuation)) => {
+            *blocking_resumes = blocking_resumes.saturating_add(1);
+            queue_blocking_continuation(
+                fallback_tx,
+                counters,
+                network,
+                pending_fallbacks,
+                fqdn,
+                continuation,
+            );
+        }
+        Err(source) => {
+            record_failure(counters, &source);
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn expire_fused_domains<C>(
+    resolver: &IterativeResolver,
+    client: &C,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
+    budget_delay_order: &mut u64,
+    writer_sender: &Option<ResultWriterSender>,
+    counters: &AtomicCounters,
+    network: &mut NetworkCounters,
+    fallback_tx: &Sender<BlockingFallbackJob>,
+    pending_fallbacks: &mut usize,
+    blocking_resumes: &mut u64,
+) -> usize
+where
+    C: EventedDnsQueryClient + ?Sized,
+{
+    let mut expired = 0usize;
+    let now = Instant::now();
+    while let Some((sequence, action)) = scheduler.expire_due_deferred(resolver, now) {
+        expired = expired.saturating_add(1);
+        authority_budgets.release_sequence(sequence);
+        handle_fused_deferred_action(
+            resolver,
+            client,
+            scheduler,
+            fallback_tx,
+            domains,
+            authority_budgets,
+            budget_delays,
+            budget_delay_order,
+            writer_sender,
+            counters,
+            network,
+            pending_fallbacks,
+            blocking_resumes,
+            sequence,
+            action,
+        );
+    }
+    expired
+}
+
+fn force_timeout_fused_tail(
+    resolver: &IterativeResolver,
+    scheduler: &mut EventedDomainScheduler,
+    domains: &mut HashMap<u64, String, ahash::RandomState>,
+    authority_budgets: &mut FusedAuthorityBudgets,
+    counters: &AtomicCounters,
+    last_processed: &mut u64,
+    last_processed_at: &mut Instant,
+) {
+    let Some(sequence) = scheduler.force_timeout_one(resolver) else {
+        return;
+    };
+    authority_budgets.release_sequence(sequence);
+    domains.remove(&sequence);
+    record_failure(counters, &ResolveError::Timeout);
+    *last_processed = counters.processed.load(Ordering::Relaxed);
+    *last_processed_at = Instant::now();
 }
 
 fn expire_evented_domains(
@@ -629,6 +1825,16 @@ fn evented_inflight_limit(config: &Config) -> usize {
     configured.max(1).min(MAX_EVENTED_INFLIGHT_LIMIT)
 }
 
+fn fused_domain_window(config: &Config) -> usize {
+    evented_inflight_limit(config).min(EVENTED_COMPLETION_DRAIN_LIMIT * 2)
+}
+
+fn fused_budget_delay_backlog(window: usize) -> usize {
+    window
+        .saturating_mul(FUSED_BUDGET_DELAY_BACKLOG_MULTIPLIER)
+        .max(window)
+}
+
 fn evented_fallback_worker_count(config: &Config) -> usize {
     let parallelism = thread::available_parallelism().map_or(1, usize::from);
     let ceiling = parallelism
@@ -668,13 +1874,46 @@ fn feed_domains(domains: Vec<String>, job_tx: &Sender<String>) -> Result<(), Inp
 }
 
 fn round_robin_by_scheduling_suffix(domains: Vec<String>) -> Vec<String> {
-    let mut group_indexes =
-        HashMap::<String, usize, ahash::RandomState>::with_capacity_and_hasher(
-            domains.len().min(1_000_000),
-            ahash::RandomState::new(),
-        );
+    if tld_suffix_round_robin_enabled() {
+        return round_robin_by_tld_then_suffix(domains);
+    }
+    round_robin_by_two_label_suffix(domains)
+}
+
+fn round_robin_by_tld_then_suffix(domains: Vec<String>) -> Vec<String> {
+    let mut tld_indexes = HashMap::<String, usize, ahash::RandomState>::with_capacity_and_hasher(
+        domains.len().min(1_000_000),
+        ahash::RandomState::new(),
+    );
+    let mut tld_groups = Vec::<Vec<String>>::new();
+    for domain in domains {
+        let key = scheduling_tld_key(&domain).to_owned();
+        match tld_indexes.entry(key) {
+            Entry::Occupied(entry) => {
+                tld_groups[*entry.get()].push(domain);
+            }
+            Entry::Vacant(entry) => {
+                let index = tld_groups.len();
+                tld_groups.push(vec![domain]);
+                entry.insert(index);
+            }
+        }
+    }
+
+    let groups = tld_groups
+        .into_iter()
+        .map(round_robin_by_two_label_suffix)
+        .map(VecDeque::from)
+        .collect::<Vec<VecDeque<String>>>();
+    round_robin_domain_groups(groups)
+}
+
+fn round_robin_by_two_label_suffix(domains: Vec<String>) -> Vec<String> {
+    let mut group_indexes = HashMap::<String, usize, ahash::RandomState>::with_capacity_and_hasher(
+        domains.len().min(1_000_000),
+        ahash::RandomState::new(),
+    );
     let mut groups = Vec::<VecDeque<String>>::new();
-    let mut active = Vec::new();
     for domain in domains {
         let key = scheduling_suffix_key(&domain).to_owned();
         match group_indexes.entry(key) {
@@ -683,13 +1922,16 @@ fn round_robin_by_scheduling_suffix(domains: Vec<String>) -> Vec<String> {
             }
             Entry::Vacant(entry) => {
                 let index = groups.len();
-                active.push(index);
                 groups.push(VecDeque::from([domain]));
                 entry.insert(index);
             }
         }
     }
+    round_robin_domain_groups(groups)
+}
 
+fn round_robin_domain_groups(mut groups: Vec<VecDeque<String>>) -> Vec<String> {
+    let mut active = (0..groups.len()).collect::<Vec<usize>>();
     let mut ordered = Vec::with_capacity(groups.iter().map(VecDeque::len).sum());
     let mut head = 0usize;
     while head < active.len() {
@@ -709,14 +1951,20 @@ fn round_robin_by_scheduling_suffix(domains: Vec<String>) -> Vec<String> {
     ordered
 }
 
+fn scheduling_tld_key(fqdn: &str) -> &str {
+    let trimmed = fqdn.trim_end_matches('.');
+    let Some(last_dot) = trimmed.rfind('.') else {
+        return fqdn;
+    };
+    &fqdn[last_dot + 1..]
+}
+
 fn scheduling_suffix_key(fqdn: &str) -> &str {
     let trimmed = fqdn.trim_end_matches('.');
     let Some(last_dot) = trimmed.rfind('.') else {
         return fqdn;
     };
-    let start = trimmed[..last_dot]
-        .rfind('.')
-        .map_or(0, |index| index + 1);
+    let start = trimmed[..last_dot].rfind('.').map_or(0, |index| index + 1);
     &fqdn[start..]
 }
 
@@ -729,20 +1977,43 @@ fn blocking_suffix_round_robin_enabled() -> bool {
 }
 
 fn parse_blocking_suffix_round_robin_enabled(value: Option<&str>) -> bool {
+    parse_suffix_round_robin_enabled(value, true)
+}
+
+fn fused_suffix_round_robin_enabled() -> bool {
+    parse_fused_suffix_round_robin_enabled(
+        std::env::var("PUGDNS_FUSED_SUFFIX_ROUND_ROBIN")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_fused_suffix_round_robin_enabled(value: Option<&str>) -> bool {
+    parse_suffix_round_robin_enabled(value, true)
+}
+
+fn tld_suffix_round_robin_enabled() -> bool {
+    parse_suffix_round_robin_enabled(
+        std::env::var("PUGDNS_TLD_SUFFIX_ROUND_ROBIN")
+            .ok()
+            .as_deref(),
+        false,
+    )
+}
+
+fn parse_suffix_round_robin_enabled(value: Option<&str>, default: bool) -> bool {
     match value {
         Some("0" | "false" | "FALSE" | "no" | "off") => false,
-        Some("1" | "true" | "TRUE" | "yes" | "on") | None => true,
-        Some(_) => true,
+        Some("1" | "true" | "TRUE" | "yes" | "on") => true,
+        None => default,
+        Some(_) => default,
     }
 }
 
 fn worker_stopped_error() -> InputError {
     InputError::ReadFile {
         path: "domain source".to_owned(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "scanner workers stopped",
-        ),
+        source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "scanner workers stopped"),
     }
 }
 
@@ -760,9 +2031,7 @@ fn add_run_counters(target: &mut RunCounters, source: RunCounters) {
     target.processed = target.processed.saturating_add(source.processed);
     target.successful = target.successful.saturating_add(source.successful);
     target.failed = target.failed.saturating_add(source.failed);
-    target.failed_timeout = target
-        .failed_timeout
-        .saturating_add(source.failed_timeout);
+    target.failed_timeout = target.failed_timeout.saturating_add(source.failed_timeout);
     target.failed_no_authorities = target
         .failed_no_authorities
         .saturating_add(source.failed_no_authorities);
@@ -775,9 +2044,7 @@ fn add_run_counters(target: &mut RunCounters, source: RunCounters) {
     target.failed_transport = target
         .failed_transport
         .saturating_add(source.failed_transport);
-    target.failed_message = target
-        .failed_message
-        .saturating_add(source.failed_message);
+    target.failed_message = target.failed_message.saturating_add(source.failed_message);
 }
 
 fn record_run_failure(counters: &mut RunCounters, error: &ResolveError) {
@@ -787,16 +2054,13 @@ fn record_run_failure(counters: &mut RunCounters, error: &ResolveError) {
             counters.failed_timeout = counters.failed_timeout.saturating_add(1);
         }
         ResolveError::NoAuthorities(_) => {
-            counters.failed_no_authorities =
-                counters.failed_no_authorities.saturating_add(1);
+            counters.failed_no_authorities = counters.failed_no_authorities.saturating_add(1);
         }
         ResolveError::EmptyReferral(_) => {
-            counters.failed_empty_referral =
-                counters.failed_empty_referral.saturating_add(1);
+            counters.failed_empty_referral = counters.failed_empty_referral.saturating_add(1);
         }
         ResolveError::DepthExceeded(_) => {
-            counters.failed_depth_exceeded =
-                counters.failed_depth_exceeded.saturating_add(1);
+            counters.failed_depth_exceeded = counters.failed_depth_exceeded.saturating_add(1);
         }
         ResolveError::Transport(_) => {
             counters.failed_transport = counters.failed_transport.saturating_add(1);
@@ -976,8 +2240,8 @@ impl AtomicCounters {
 mod tests {
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
@@ -1078,6 +2342,32 @@ mod tests {
     }
 
     #[test]
+    fn tld_suffix_round_robin_interleaves_tlds_before_suffixes() {
+        let input = vec![
+            "a.one.example.".to_owned(),
+            "b.one.example.".to_owned(),
+            "c.one.example.".to_owned(),
+            "a.two.example.".to_owned(),
+            "b.two.example.".to_owned(),
+            "a.other.test.".to_owned(),
+        ];
+
+        let ordered = round_robin_by_tld_then_suffix(input);
+
+        assert_eq!(
+            ordered,
+            vec![
+                "a.one.example.",
+                "a.other.test.",
+                "a.two.example.",
+                "b.one.example.",
+                "b.two.example.",
+                "c.one.example.",
+            ]
+        );
+    }
+
+    #[test]
     fn suffix_round_robin_is_enabled_unless_explicitly_disabled() {
         assert!(parse_blocking_suffix_round_robin_enabled(None));
         assert!(parse_blocking_suffix_round_robin_enabled(Some("1")));
@@ -1085,6 +2375,9 @@ mod tests {
         assert!(!parse_blocking_suffix_round_robin_enabled(Some("0")));
         assert!(!parse_blocking_suffix_round_robin_enabled(Some("false")));
         assert!(!parse_blocking_suffix_round_robin_enabled(Some("off")));
+        assert!(parse_fused_suffix_round_robin_enabled(None));
+        assert!(parse_fused_suffix_round_robin_enabled(Some("1")));
+        assert!(!parse_fused_suffix_round_robin_enabled(Some("0")));
     }
 
     #[derive(Debug, Default)]
@@ -1170,14 +2463,9 @@ mod tests {
             "api.example.com".to_owned(),
         ]);
 
-        let result = run_evented_iterative_scan_with_resolver(
-            &mut config,
-            source,
-            3,
-            resolver,
-            &client,
-        )
-        .expect("evented scan should complete");
+        let result =
+            run_evented_iterative_scan_with_resolver(&mut config, source, 3, resolver, &client)
+                .expect("evented scan should complete");
 
         assert_eq!(client.submissions(), 2);
         assert_eq!(result.counters.input, 3);
@@ -1214,14 +2502,9 @@ mod tests {
             "ok.example.com".to_owned(),
         ]);
 
-        let result = run_evented_iterative_scan_with_resolver(
-            &mut config,
-            source,
-            2,
-            resolver,
-            &client,
-        )
-        .expect("evented scan should complete");
+        let result =
+            run_evented_iterative_scan_with_resolver(&mut config, source, 2, resolver, &client)
+                .expect("evented scan should complete");
 
         assert_eq!(result.counters.processed, 2);
         assert_eq!(result.counters.successful, 2);
@@ -1248,19 +2531,114 @@ mod tests {
         let client = NoGlueReferralEventedClient::default();
         let source = DomainSource::inline(vec!["www.child.example".to_owned()]);
 
-        let result = run_evented_iterative_scan_with_resolver(
-            &mut config,
-            source,
-            1,
-            resolver,
-            &client,
-        )
-        .expect("evented scan should complete");
+        let result =
+            run_evented_iterative_scan_with_resolver(&mut config, source, 1, resolver, &client)
+                .expect("evented scan should complete");
 
         assert_eq!(result.counters.processed, 1);
         assert_eq!(result.counters.successful, 1);
         assert_eq!(result.counters.failed, 0);
         assert_eq!(result.writer.saved, 1);
+    }
+
+    #[test]
+    fn fused_iterative_scan_resumes_no_glue_on_fallback_worker() {
+        let mut config = Config {
+            resolve_mode: "iterative".to_owned(),
+            output_file: String::new(),
+            iterative_qname_minimize: false,
+            iterative_workers: 4096,
+            inflight_limit: 1,
+            max_batch_size: 1,
+            ..Config::default()
+        };
+        let resolver = Arc::new(IterativeResolver::with_client(
+            &config,
+            Arc::new(ResumeOnlyFallbackClient),
+        ));
+        let client = NoGlueReferralEventedClient::default();
+        let source = DomainSource::inline(vec!["www.child.example".to_owned()]);
+
+        let result =
+            run_fused_iterative_scan_with_resolver(&mut config, source, 1, resolver, &client)
+                .expect("fused scan should complete");
+
+        assert_eq!(result.counters.processed, 1);
+        assert_eq!(result.counters.successful, 1);
+        assert_eq!(result.counters.failed, 0);
+        assert_eq!(result.writer.saved, 1);
+        assert_eq!(result.iterative.fused_blocking_resumes, 1);
+    }
+
+    #[test]
+    fn fused_expiration_completes_expired_domain() {
+        let config = Config {
+            resolve_mode: "iterative".to_owned(),
+            output_file: String::new(),
+            iterative_qname_minimize: false,
+            iterative_timeout: Duration::from_millis(1),
+            iterative_authority_fanout: 0,
+            iterative_auth_authority_fanout: 0,
+            authority_ip_qps: 1_000,
+            authority_ip_burst: 1_000,
+            authority_ip_inflight: 1,
+            authority_prefix_qps: 1_000,
+            authority_prefix_burst: 1_000,
+            authority_prefix_inflight: 1,
+            authority_zone_qps: 1_000,
+            authority_zone_burst: 1_000,
+            authority_zone_inflight: 1,
+            ..Config::default()
+        };
+        let resolver = Arc::new(IterativeResolver::with_client(
+            &config,
+            Arc::new(TimeoutClient),
+        ));
+        let client = SilentEventedClient::default();
+        let mut scheduler = EventedDomainScheduler::with_capacity(1);
+        let mut domains = HashMap::<u64, String, ahash::RandomState>::with_capacity_and_hasher(
+            1,
+            ahash::RandomState::new(),
+        );
+        let counters = AtomicCounters::default();
+
+        submit_evented_domain(
+            &resolver,
+            &client,
+            &mut scheduler,
+            &mut domains,
+            &counters,
+            "expired.example.".to_owned(),
+        );
+
+        thread::sleep(Duration::from_millis(2));
+        let mut network = NetworkCounters::default();
+        let (fallback_tx, _fallback_rx) = unbounded::<BlockingFallbackJob>();
+        let mut pending_fallbacks = 0usize;
+        let mut blocking_resumes = 0;
+        let mut authority_budgets = FusedAuthorityBudgets::new(&Config::default());
+        let mut budget_delays = BinaryHeap::<FusedBudgetDelay>::new();
+        let mut budget_delay_order = 0u64;
+        let expired = expire_fused_domains(
+            &resolver,
+            &client,
+            &mut scheduler,
+            &mut domains,
+            &mut authority_budgets,
+            &mut budget_delays,
+            &mut budget_delay_order,
+            &None,
+            &counters,
+            &mut network,
+            &fallback_tx,
+            &mut pending_fallbacks,
+            &mut blocking_resumes,
+        );
+
+        assert_eq!(expired, 1);
+        assert_eq!(pending_fallbacks, 0);
+        assert_eq!(counters.processed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1284,6 +2662,196 @@ mod tests {
         };
 
         assert_eq!(evented_inflight_limit(&config), 512);
+    }
+
+    #[test]
+    fn fused_domain_window_keeps_coordinator_responsive() {
+        let config = Config {
+            max_batch_size: 524_288,
+            inflight_limit: 524_288,
+            iterative_authority_fanout: 6,
+            iterative_auth_authority_fanout: 5,
+            authority_ip_inflight: 128,
+            authority_prefix_inflight: 512,
+            authority_zone_inflight: 256,
+            ..Config::default()
+        };
+
+        assert_eq!(evented_inflight_limit(&config), MAX_EVENTED_INFLIGHT_LIMIT);
+        assert_eq!(
+            fused_domain_window(&config),
+            EVENTED_COMPLETION_DRAIN_LIMIT * 2
+        );
+    }
+
+    #[test]
+    fn fused_budget_delay_backlog_keeps_delays_outside_active_window() {
+        let window = EVENTED_COMPLETION_DRAIN_LIMIT * 2;
+
+        assert_eq!(
+            fused_budget_delay_backlog(window),
+            window * FUSED_BUDGET_DELAY_BACKLOG_MULTIPLIER
+        );
+    }
+
+    #[test]
+    fn fused_authority_budget_releases_inflight_leases() {
+        let config = Config {
+            iterative_authority_fanout: 1,
+            authority_zone_inflight: 1,
+            authority_zone_qps: 1_000,
+            authority_zone_burst: 1_000,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let state = EventedDomainState::start(&resolver, "example.com.", RecordType::A)
+            .expect("root authority request should prepare");
+        let mut budgets = FusedAuthorityBudgets::new(&config);
+        let now = Instant::now();
+        let first = match budgets.admit(state.current_request(), now) {
+            FusedBudgetAdmission::Admitted(lease) => lease,
+            other => panic!("first authority request should be admitted: {other:?}"),
+        };
+        budgets.track(42, first);
+
+        assert!(matches!(
+            budgets.admit(state.current_request(), now),
+            FusedBudgetAdmission::Delayed(_)
+        ));
+
+        budgets.release_sequence(42);
+        assert!(matches!(
+            budgets.admit(state.current_request(), now),
+            FusedBudgetAdmission::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn fused_authority_budget_admits_available_partial_fanout() {
+        let config = Config {
+            iterative_authority_fanout: 3,
+            authority_ip_qps: 1,
+            authority_ip_burst: 1,
+            authority_ip_inflight: 1,
+            authority_prefix_qps: 1_000,
+            authority_prefix_burst: 1_000,
+            authority_prefix_inflight: 1_000,
+            authority_zone_qps: 1_000,
+            authority_zone_burst: 1_000,
+            authority_zone_inflight: 1_000,
+            ..Config::default()
+        };
+        let resolver = IterativeResolver::with_client(&config, Arc::new(TimeoutClient));
+        let state = EventedDomainState::start(&resolver, "example.com.", RecordType::A)
+            .expect("root authority request should prepare");
+        let servers = state.current_request().authority_servers();
+        assert!(servers.len() >= 3);
+        let first = servers[0];
+        let second = servers[1];
+        let third = servers[2];
+        let mut budgets = FusedAuthorityBudgets::new(&config);
+        let now = Instant::now();
+        assert!(budgets.budgets.admit(third, ".", now).is_admitted());
+
+        let lease = match budgets.admit(state.current_request(), now) {
+            FusedBudgetAdmission::Admitted(lease) => lease,
+            other => panic!("available authority subset should be admitted: {other:?}"),
+        };
+        assert_eq!(lease.servers.as_slice(), &[first, second]);
+
+        assert!(matches!(
+            budgets.budgets.admit(first, ".", now),
+            crate::authority_budget::BudgetDecision::Delayed(_)
+        ));
+        budgets.cancel_lease(&lease);
+        assert!(budgets.budgets.admit(first, ".", now).is_admitted());
+    }
+
+    #[test]
+    fn budgeted_admission_drains_completions_while_waiting() {
+        let config = AuthorityBudgetConfig {
+            ip: crate::authority_budget::AuthorityLimit::new(1_000, 1_000, 1),
+            prefix: crate::authority_budget::AuthorityLimit::new(1_000, 1_000, 1),
+            zone: crate::authority_budget::AuthorityLimit::new(1_000, 1_000, 1),
+            deny_ip_ranges: Vec::new(),
+            deny_zones: Vec::new(),
+        };
+        let inner: &'static ManualCompletionEventedClient =
+            Box::leak(Box::new(ManualCompletionEventedClient::default()));
+        let client: &'static BudgetedEventedClient<'static, ManualCompletionEventedClient> =
+            Box::leak(Box::new(BudgetedEventedClient::new(inner, config)));
+        let servers = ServerBatch::from_slice(&[Ipv4Addr::new(192, 0, 2, 53)]);
+        let first = client
+            .submit_many_normalized_owned_with_timeout(
+                servers.clone(),
+                "first.example.",
+                RecordType::A,
+                false,
+                Duration::from_secs(1),
+            )
+            .expect("first request should fill the budget");
+        inner.push_completion(EventedQueryCompletion {
+            sequence: first.sequence(),
+            result: Ok(answer_outcome("first.example.", RecordType::A)),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let submitted = client
+                .submit_many_normalized_owned_with_timeout(
+                    servers,
+                    "second.example.",
+                    RecordType::A,
+                    false,
+                    Duration::from_secs(1),
+                )
+                .is_ok();
+            let _ = sender.send(submitted);
+        });
+
+        assert_eq!(receiver.recv_timeout(Duration::from_millis(100)), Ok(true));
+        assert_eq!(
+            client
+                .try_recv_evented()
+                .expect("drained completion should be replayed")
+                .sequence,
+            first.sequence()
+        );
+    }
+
+    #[test]
+    fn budgeted_admission_keeps_partial_batch_reservations() {
+        let config = AuthorityBudgetConfig {
+            ip: crate::authority_budget::AuthorityLimit::new(1_000, 1_000, 8),
+            prefix: crate::authority_budget::AuthorityLimit::new(1_000, 1_000, 8),
+            zone: crate::authority_budget::AuthorityLimit::new(1_000, 1, 8),
+            deny_ip_ranges: Vec::new(),
+            deny_zones: Vec::new(),
+        };
+        let inner: &'static ManualCompletionEventedClient =
+            Box::leak(Box::new(ManualCompletionEventedClient::default()));
+        let client: &'static BudgetedEventedClient<'static, ManualCompletionEventedClient> =
+            Box::leak(Box::new(BudgetedEventedClient::new(inner, config)));
+        let servers = ServerBatch::from_slice(&[
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ]);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let submitted = client
+                .submit_many_normalized_owned_with_timeout(
+                    servers,
+                    "batch.example.",
+                    RecordType::A,
+                    false,
+                    Duration::from_secs(1),
+                )
+                .is_ok();
+            let _ = sender.send(submitted);
+        });
+
+        assert_eq!(receiver.recv_timeout(Duration::from_millis(100)), Ok(true));
     }
 
     fn answer_outcome(qname: &str, qtype: RecordType) -> ResolveOutcome {
@@ -1384,6 +2952,99 @@ mod tests {
                 return Ok(answer_outcome(qname, qtype));
             }
             Err(ResolveError::Timeout)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct SilentEventedClient {
+        next_sequence: AtomicU64,
+    }
+
+    impl EventedDnsQueryClient for SilentEventedClient {
+        fn submit_many_normalized_owned_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            _qname: &str,
+            _qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(EventedAuthorityHandle::new(sequence))
+        }
+
+        fn submit_many_normalized_owned_plain_with_timeout(
+            &self,
+            servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            recursion_desired: bool,
+            timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit_many_normalized_owned_with_timeout(
+                servers,
+                qname,
+                qtype,
+                recursion_desired,
+                timeout,
+            )
+        }
+
+        fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+            None
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ManualCompletionEventedClient {
+        next_sequence: AtomicU64,
+        completions: Mutex<VecDeque<EventedQueryCompletion>>,
+    }
+
+    impl ManualCompletionEventedClient {
+        fn push_completion(&self, completion: EventedQueryCompletion) {
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .push_back(completion);
+        }
+    }
+
+    impl EventedDnsQueryClient for ManualCompletionEventedClient {
+        fn submit_many_normalized_owned_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            _qname: &str,
+            _qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(EventedAuthorityHandle::new(sequence))
+        }
+
+        fn submit_many_normalized_owned_plain_with_timeout(
+            &self,
+            servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            recursion_desired: bool,
+            timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit_many_normalized_owned_with_timeout(
+                servers,
+                qname,
+                qtype,
+                recursion_desired,
+                timeout,
+            )
+        }
+
+        fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .pop_front()
         }
     }
 
@@ -1547,11 +3208,7 @@ mod tests {
             Some(queued.completion)
         }
 
-        fn drain_evented(
-            &self,
-            output: &mut Vec<EventedQueryCompletion>,
-            _limit: usize,
-        ) -> usize {
+        fn drain_evented(&self, output: &mut Vec<EventedQueryCompletion>, _limit: usize) -> usize {
             let Some(completion) = self.try_recv_evented() else {
                 return 0;
             };

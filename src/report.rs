@@ -88,6 +88,10 @@ pub struct RunReport {
 pub struct ReportConfig {
     /// Resolve mode.
     pub resolve_mode: String,
+    /// Iterative engine.
+    pub iterative_engine: String,
+    /// Authority scheduling profile.
+    pub authority_profile: String,
     /// Worker count.
     pub workers: usize,
     /// Recursive resolver count.
@@ -114,6 +118,8 @@ pub struct ReportConfig {
     pub iterative_qname_minimize: bool,
     /// Maximum iterative authorities queried per batch.
     pub iterative_authority_fanout: usize,
+    /// Maximum TLD authorities queried per batch.
+    pub iterative_tld_authority_fanout: usize,
     /// Maximum non-TLD authorities queried per batch.
     pub iterative_auth_authority_fanout: usize,
     /// Consecutive authority batch timeouts before cooldown.
@@ -136,6 +142,28 @@ pub struct ReportConfig {
     pub iterative_referral_address_timeout_fallback: bool,
     /// Active AF_XDP client wait before blocking on the response channel.
     pub iterative_xdp_client_spin: String,
+    /// Whether persistent iterative warm cache is enabled.
+    pub warm_cache_enabled: bool,
+    /// Persistent iterative warm-cache path.
+    pub warm_cache_file: String,
+    /// Per-authority-IP QPS cap.
+    pub authority_ip_qps: u32,
+    /// Per-authority-IP burst cap.
+    pub authority_ip_burst: u32,
+    /// Per-authority-IP in-flight cap.
+    pub authority_ip_inflight: u32,
+    /// Per-IPv4 `/24` QPS cap.
+    pub authority_prefix_qps: u32,
+    /// Per-IPv4 `/24` burst cap.
+    pub authority_prefix_burst: u32,
+    /// Per-IPv4 `/24` in-flight cap.
+    pub authority_prefix_inflight: u32,
+    /// Per-zone QPS cap.
+    pub authority_zone_qps: u32,
+    /// Per-zone burst cap.
+    pub authority_zone_burst: u32,
+    /// Per-zone in-flight cap.
+    pub authority_zone_inflight: u32,
     /// Output enabled.
     pub output_enabled: bool,
     /// Output mode.
@@ -354,6 +382,8 @@ pub fn build_report(
         duration_seconds: seconds,
         config: ReportConfig {
             resolve_mode: config.resolve_mode.clone(),
+            iterative_engine: config.iterative_engine.clone(),
+            authority_profile: config.authority_profile.clone(),
             workers: worker_count(config),
             nameserver_count: config.nameservers.len(),
             retry_timeout: humantime::format_duration(config.retry_timeout).to_string(),
@@ -371,9 +401,9 @@ pub fn build_report(
             .to_string(),
             iterative_qname_minimize: config.iterative_qname_minimize,
             iterative_authority_fanout: config.iterative_authority_fanout,
+            iterative_tld_authority_fanout: config.iterative_tld_authority_fanout,
             iterative_auth_authority_fanout: config.iterative_auth_authority_fanout,
-            iterative_authority_cooldown_timeouts: config
-                .iterative_authority_cooldown_timeouts,
+            iterative_authority_cooldown_timeouts: config.iterative_authority_cooldown_timeouts,
             iterative_hedge_delay: humantime::format_duration(config.iterative_hedge_delay)
                 .to_string(),
             iterative_hedge_initial_servers: config.iterative_hedge_initial_servers,
@@ -387,10 +417,19 @@ pub fn build_report(
             iterative_referral_immediate_servers: config.iterative_referral_immediate_servers,
             iterative_referral_address_timeout_fallback: config
                 .iterative_referral_address_timeout_fallback,
-            iterative_xdp_client_spin: humantime::format_duration(
-                config.iterative_xdp_client_spin,
-            )
-            .to_string(),
+            iterative_xdp_client_spin: humantime::format_duration(config.iterative_xdp_client_spin)
+                .to_string(),
+            warm_cache_enabled: config.warm_cache_enabled,
+            warm_cache_file: config.warm_cache_file.clone(),
+            authority_ip_qps: config.authority_ip_qps,
+            authority_ip_burst: config.authority_ip_burst,
+            authority_ip_inflight: config.authority_ip_inflight,
+            authority_prefix_qps: config.authority_prefix_qps,
+            authority_prefix_burst: config.authority_prefix_burst,
+            authority_prefix_inflight: config.authority_prefix_inflight,
+            authority_zone_qps: config.authority_zone_qps,
+            authority_zone_burst: config.authority_zone_burst,
+            authority_zone_inflight: config.authority_zone_inflight,
             output_enabled: !config.output_file.is_empty(),
             output_mode: config.output_mode.clone(),
             xdp_mode: config.xdp_mode.clone(),
@@ -440,8 +479,8 @@ pub fn build_report(
 ///
 /// Returns `ReportError` if serialization or writing fails.
 pub fn write_metrics(path: &str, report: &RunReport) -> Result<(), ReportError> {
-    let mut data =
-        serde_json::to_vec_pretty(report).map_err(|source| ReportError::Serialize(source.to_string()))?;
+    let mut data = serde_json::to_vec_pretty(report)
+        .map_err(|source| ReportError::Serialize(source.to_string()))?;
     data.push(b'\n');
     fs::write(path, data).map_err(|source| ReportError::WriteFile {
         path: path.to_owned(),
@@ -460,75 +499,102 @@ pub fn render_summary(config: &Config, report: &RunReport) {
         return;
     }
     if config.summary == "json" {
-        match serde_json::to_string(report) {
+        let summary = serde_json::json!({
+            "duration_seconds": report.duration_seconds,
+            "domains": {
+                "processed": report.domains.processed,
+                "saved": report.domains.successful,
+                "failed": report.domains.failed,
+                "skipped": report.domains.skipped,
+                "write_errors": report.domains.write_errors,
+            },
+            "speed": {
+                "domains_per_second": report.throughput.domains_per_second,
+                "queries_per_second": report.throughput.tx_packets_per_second,
+            },
+            "issues": report.diagnostics.bottlenecks,
+        });
+        match serde_json::to_string(&summary) {
             Ok(line) => println!("{line}"),
             Err(source) => eprintln!("failed to marshal summary: {source}"),
         }
         return;
     }
 
+    let runtime = humantime::format_duration(Duration::from_secs_f64(report.duration_seconds));
+    let queries_per_second = report.throughput.tx_packets_per_second;
+
     eprintln!();
-    eprintln!("============================================================");
-    eprintln!("PugDNS Rust Scan Report");
-    eprintln!("============================================================");
+    eprintln!("Scan complete in {runtime}");
     eprintln!(
-        "Runtime: {} | mode={} | queries/domain={:.2}",
-        humantime::format_duration(Duration::from_secs_f64(report.duration_seconds)),
-        report.config.resolve_mode,
-        report.throughput.queries_per_domain
+        "Domains: {} processed · {} saved · {} failed",
+        report.domains.processed, report.domains.successful, report.domains.failed
     );
     eprintln!(
-        "Domains: input={} unique={} processed={} saved={} failed={} skipped={}",
-        report.domains.input,
-        report.domains.unique,
-        report.domains.processed,
-        report.domains.successful,
-        report.domains.failed,
-        report.domains.skipped
+        "Speed: {:.0} domains/s · {:.0} queries/s",
+        report.throughput.domains_per_second, queries_per_second
     );
-    eprintln!(
-        "Throughput: domains/s={:.2} tx={:.2}MB/s rx={:.2}MB/s tx_pps={:.0} rx_pps={:.0}",
-        report.throughput.domains_per_second,
-        report.throughput.tx_megabytes_per_second,
-        report.throughput.rx_megabytes_per_second,
-        report.throughput.tx_packets_per_second,
-        report.throughput.rx_packets_per_second
-    );
-    eprintln!(
-        "Process: cpu={:.2}x ctx/s={:.0} ctx/domain={:.2} maxrss={}KB",
-        report.process.cpu_utilization,
-        report.process.context_switches_per_second,
-        report.process.context_switches_per_domain,
-        report.process.max_rss_kb
-    );
-    if report.iterative.queries > 0 {
+    if report.domains.skipped > 0 || report.domains.write_errors > 0 {
         eprintln!(
-            "Iterative: queries={} referrals={} fallback={}/{}/{}/{} cache={}/{} addr-early={} skips={} timeouts={} errors={}",
-            report.iterative.queries,
-            report.iterative.referrals,
-            report.iterative.referral_timeout_fallbacks,
-            report.iterative.referral_cached_timeout_fallbacks,
-            report.iterative.referral_address_timeout_fallbacks,
-            report.iterative.referral_empty_fallbacks,
-            report.iterative.cut_cache_hits,
-            report.iterative.cut_cache_misses,
-            report.iterative.addr_early_returns,
-            report.iterative.addr_lookup_skips,
-            report.iterative.timeouts,
-            report.iterative.query_errors
+            "Output: {} skipped · {} write errors",
+            report.domains.skipped, report.domains.write_errors
         );
+    }
+    if !config.metrics_file.is_empty() {
+        eprintln!("Metrics: {}", config.metrics_file);
     }
     if !report.diagnostics.bottlenecks.is_empty() {
-        eprintln!(
-            "Bottlenecks: {} | stale={:.2}% kernel_filtered={:.2}% authority_timeouts={:.2}% failed_timeouts={:.2}%",
-            report.diagnostics.bottlenecks.join(","),
-            report.diagnostics.stale_response_ratio * 100.0,
-            report.diagnostics.kernel_filtered_response_ratio * 100.0,
-            report.diagnostics.authority_timeout_ratio * 100.0,
-            report.diagnostics.failed_timeout_ratio * 100.0
-        );
+        if config.verbose {
+            eprintln!("Issues: {}", report.diagnostics.bottlenecks.join(", "));
+        } else {
+            eprintln!("Issues detected; rerun with --verbose or use --metrics-file for details");
+        }
     }
-    eprintln!("============================================================");
+
+    if config.verbose {
+        eprintln!(
+            "Details: mode={} unique={} input={} queries/domain={:.2} tx={:.2}MB/s rx={:.2}MB/s",
+            report.config.resolve_mode,
+            report.domains.unique,
+            report.domains.input,
+            report.throughput.queries_per_domain,
+            report.throughput.tx_megabytes_per_second,
+            report.throughput.rx_megabytes_per_second
+        );
+        eprintln!(
+            "Process: cpu={:.2}x ctx/s={:.0} ctx/domain={:.2} maxrss={}KB",
+            report.process.cpu_utilization,
+            report.process.context_switches_per_second,
+            report.process.context_switches_per_domain,
+            report.process.max_rss_kb
+        );
+        if report.iterative.queries > 0 {
+            eprintln!(
+                "Iterative: queries={} referrals={} fallback={}/{}/{}/{} cache={}/{} addr-early={} skips={} timeouts={} errors={}",
+                report.iterative.queries,
+                report.iterative.referrals,
+                report.iterative.referral_timeout_fallbacks,
+                report.iterative.referral_cached_timeout_fallbacks,
+                report.iterative.referral_address_timeout_fallbacks,
+                report.iterative.referral_empty_fallbacks,
+                report.iterative.cut_cache_hits,
+                report.iterative.cut_cache_misses,
+                report.iterative.addr_early_returns,
+                report.iterative.addr_lookup_skips,
+                report.iterative.timeouts,
+                report.iterative.query_errors
+            );
+        }
+        if !report.diagnostics.bottlenecks.is_empty() {
+            eprintln!(
+                "Diagnostics: stale={:.2}% kernel_filtered={:.2}% authority_timeouts={:.2}% failed_timeouts={:.2}%",
+                report.diagnostics.stale_response_ratio * 100.0,
+                report.diagnostics.kernel_filtered_response_ratio * 100.0,
+                report.diagnostics.authority_timeout_ratio * 100.0,
+                report.diagnostics.failed_timeout_ratio * 100.0
+            );
+        }
+    }
 }
 
 fn build_diagnostics(
@@ -541,13 +607,19 @@ fn build_diagnostics(
         .authority_successes
         .saturating_add(iterative.authority_timeouts)
         .saturating_add(iterative.authority_failures);
-    let stale_response_ratio = ratio(iterative.xdp_stale_responses, iterative.xdp_ring_records.max(1));
+    let stale_response_ratio = ratio(
+        iterative.xdp_stale_responses,
+        iterative.xdp_ring_records.max(1),
+    );
     let matched_response_records = iterative
         .xdp_ring_records
         .saturating_add(iterative.xdp_filtered_responses);
-    let kernel_filtered_response_ratio =
-        ratio(iterative.xdp_filtered_responses, matched_response_records.max(1));
-    let authority_timeout_ratio = ratio(iterative.authority_timeouts, authority_observations.max(1));
+    let kernel_filtered_response_ratio = ratio(
+        iterative.xdp_filtered_responses,
+        matched_response_records.max(1),
+    );
+    let authority_timeout_ratio =
+        ratio(iterative.authority_timeouts, authority_observations.max(1));
     let failed_timeout_ratio = ratio(counters.failed_timeout, counters.processed.max(1));
     let root_query_timeout_ratio = ratio(
         iterative.root_query_timeouts,
@@ -585,20 +657,15 @@ fn build_diagnostics(
         iterative.xdp_client_spin_hits,
         iterative.xdp_engine_requests.max(1),
     );
-    let addr_lookup_skip_ratio = ratio(
-        iterative.addr_lookup_skips,
-        iterative.glue_misses.max(1),
-    );
+    let addr_lookup_skip_ratio = ratio(iterative.addr_lookup_skips, iterative.glue_misses.max(1));
     let referral_empty_fallback_ratio = ratio(
         iterative
             .referral_empty_fallbacks
             .saturating_add(iterative.referral_address_timeout_fallbacks),
         iterative.referrals.max(1),
     );
-    let xdp_client_average_wait_ms = nanos_average_to_ms(
-        iterative.xdp_client_wait_nanos,
-        iterative.xdp_client_waits,
-    );
+    let xdp_client_average_wait_ms =
+        nanos_average_to_ms(iterative.xdp_client_wait_nanos, iterative.xdp_client_waits);
     let xdp_client_max_wait_ms = nanos_to_ms(iterative.xdp_client_wait_max_nanos);
     let xdp_client_average_send_wait_us = nanos_average_to_us(
         iterative.xdp_client_send_wait_nanos,

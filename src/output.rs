@@ -53,6 +53,12 @@ pub struct WriterResult {
     message: Message,
 }
 
+#[derive(Debug)]
+struct WriterNameResult {
+    name: String,
+    rcode: u16,
+}
+
 impl WriterResult {
     /// Create a writer result.
     ///
@@ -75,6 +81,7 @@ impl WriterResult {
 #[derive(Debug)]
 enum WriterEntry {
     Result(WriterResult),
+    Name(WriterNameResult),
     DiscoveredNs(JsonDnsRecord),
 }
 
@@ -107,15 +114,14 @@ impl ResultWriterSender {
             .map_err(|_| OutputError::Closed)
     }
 
+    /// Queue one names-mode result without a full DNS message decode.
+    pub fn send_name(&self, name: String, rcode: u16) -> Result<(), OutputError> {
+        self.sender
+            .send(WriterEntry::Name(WriterNameResult { name, rcode }))
+            .map_err(|_| OutputError::Closed)
+    }
+
     /// Queue one discovered NS record.
-    ///
-    /// # Arguments
-    ///
-    /// * `record` - Structured NS record discovered by iterative resolution.
-    ///
-    /// # Errors
-    ///
-    /// Returns `OutputError::Closed` if the writer has shut down.
     pub fn send_discovered_ns(&self, record: JsonDnsRecord) -> Result<(), OutputError> {
         self.sender
             .send(WriterEntry::DiscoveredNs(record))
@@ -144,14 +150,18 @@ impl ResultWriter {
             let handle = thread::spawn(move || {
                 let mut stats = WriterStats::default();
                 for entry in receiver {
-                    if let WriterEntry::Result(result) = entry {
-                        let rcode = response_code_u16(result.message.metadata.response_code);
-                        if skip_codes.contains(&rcode) {
-                            stats.skipped += 1;
-                            continue;
+                    let rcode = match &entry {
+                        WriterEntry::Result(result) => {
+                            response_code_u16(result.message.metadata.response_code)
                         }
-                        stats.saved += 1;
+                        WriterEntry::Name(result) => result.rcode,
+                        WriterEntry::DiscoveredNs(_) => continue,
+                    };
+                    if skip_codes.contains(&rcode) {
+                        stats.skipped += 1;
+                        continue;
                     }
+                    stats.saved += 1;
                 }
                 stats
             });
@@ -179,11 +189,20 @@ impl ResultWriter {
                             continue;
                         }
                         if mode == "names" {
-                            write_name_result(&mut writer, &result)
+                            write_name_result(&mut writer, &result.fallback_name)
                         } else {
                             write_json_result(&mut writer, &result)
                         }
                         .map(|()| {
+                            stats.saved += 1;
+                        })
+                    }
+                    WriterEntry::Name(result) => {
+                        if skip_codes.contains(&result.rcode) {
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        write_name_result(&mut writer, &result.name).map(|()| {
                             stats.saved += 1;
                         })
                     }
@@ -257,8 +276,8 @@ impl ResultWriter {
     }
 }
 
-fn write_name_result<W: Write>(writer: &mut W, result: &WriterResult) -> std::io::Result<()> {
-    writer.write_all(result.fallback_name.as_bytes())?;
+fn write_name_result<W: Write>(writer: &mut W, name: &str) -> std::io::Result<()> {
+    writer.write_all(name.as_bytes())?;
     writer.write_all(b"\n")
 }
 
@@ -268,10 +287,7 @@ fn write_json_result<W: Write>(writer: &mut W, result: &WriterResult) -> std::io
     writer.write_all(b"\n")
 }
 
-fn write_json_ns_record<W: Write>(
-    writer: &mut W,
-    record: JsonDnsRecord,
-) -> std::io::Result<()> {
+fn write_json_ns_record<W: Write>(writer: &mut W, record: JsonDnsRecord) -> std::io::Result<()> {
     let json = JsonDnsResult::from_discovered_ns(record);
     serde_json::to_writer(&mut *writer, &json).map_err(std::io::Error::other)?;
     writer.write_all(b"\n")
@@ -293,7 +309,7 @@ mod tests {
         let result = WriterResult::new("www.example.com.", message);
         let mut output = Vec::new();
 
-        write_name_result(&mut output, &result).expect("name result should write");
+        write_name_result(&mut output, &result.fallback_name).expect("name result should write");
 
         assert_eq!(
             String::from_utf8(output).expect("output should be UTF-8"),
@@ -308,14 +324,14 @@ mod tests {
 
         let mut message = Message::new(7, MessageType::Response, OpCode::Query);
         message.add_query(Query::query(
-            Name::from_ascii("www.child.example.").expect("test name should parse"),
-            RecordType::A,
+            Name::from_ascii("child.example.").expect("test name should parse"),
+            RecordType::NS,
         ));
         message.add_authority(hickory_proto::rr::Record::from_rdata(
             Name::from_ascii("child.example.").expect("test name should parse"),
             300,
             RData::NS(NS(
-                Name::from_ascii("NS1.Child.Example.").expect("test name should parse"),
+                Name::from_ascii("NS1.Child.Example.").expect("test name should parse")
             )),
         ));
         let result = WriterResult::new("www.child.example.", message);

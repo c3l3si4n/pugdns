@@ -1,6 +1,7 @@
 *bpfel*
 *bpfeb*
 *.txt
+!blocked-cidrs.txt
 pugdns
 results.json
 results.jsonl

@@ -49,15 +49,13 @@ fn compile_bpf_object(source_path: &Path, output_path: &Path, target: &str) {
         }
     }
 
-    let status = command
-        .status()
-        .unwrap_or_else(|source| {
-            panic!(
-                "failed to execute {} while compiling {}: {source}",
-                clang.display(),
-                source_path.display()
-            )
-        });
+    let status = command.status().unwrap_or_else(|source| {
+        panic!(
+            "failed to execute {} while compiling {}: {source}",
+            clang.display(),
+            source_path.display()
+        )
+    });
 
     if !status.success() {
         panic!(

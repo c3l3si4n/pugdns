@@ -5,14 +5,18 @@
 //! critical path.
 
 pub mod authority;
+pub mod authority_budget;
 pub mod config;
+pub mod dns_fast_parse;
 pub mod dns_wire;
 pub mod dnsmsg;
 pub mod doctor;
+pub mod fused;
 pub mod input;
 pub mod output;
 pub mod packet;
 pub mod report;
 pub mod resolver;
 pub mod scan;
+pub mod warm_cache;
 pub mod xdp_scan;

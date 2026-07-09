@@ -30,7 +30,7 @@ pub enum DnsMessageError {
 /// JSONL output for one DNS response.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonDnsResult {
-    /// Query name.
+    /// Requested input name.
     pub name: String,
     /// Numeric response code.
     pub rcode: u16,
@@ -64,18 +64,33 @@ pub struct JsonDnsRecord {
 }
 
 impl JsonDnsResult {
+    /// Build a JSON-friendly result for a discovered NS record.
+    pub fn from_discovered_ns(record: JsonDnsRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            rcode: 0,
+            rcode_text: "NOERROR".to_owned(),
+            truncated: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            records: Vec::new(),
+            ns_records: vec![record],
+        }
+    }
+
     /// Build a JSON-friendly result from a DNS response.
     ///
     /// # Arguments
     ///
-    /// * `fallback_name` - Name used when the response has no question section.
+    /// * `fallback_name` - Original requested input name.
     /// * `message` - Parsed DNS message.
     ///
     /// # Returns
     ///
     /// JSON-serializable response summary.
     pub fn from_message(fallback_name: &str, message: &Message) -> Self {
-        let name = question_name(message).unwrap_or_else(|| normalize_dns_name(fallback_name));
+        let name = normalize_dns_name(fallback_name);
         let rcode = response_code_u16(message.metadata.response_code);
         Self {
             name,
@@ -87,29 +102,6 @@ impl JsonDnsResult {
             additionals: message.additionals.iter().map(record_to_string).collect(),
             records: message.answers.iter().map(json_record).collect(),
             ns_records: json_ns_records(message),
-        }
-    }
-
-    /// Build a JSON-friendly synthetic result for one discovered NS record.
-    ///
-    /// # Arguments
-    ///
-    /// * `record` - Nameserver record discovered while walking authorities.
-    ///
-    /// # Returns
-    ///
-    /// JSON-serializable response summary containing the NS record.
-    pub fn from_discovered_ns(record: JsonDnsRecord) -> Self {
-        Self {
-            name: record.name.clone(),
-            rcode: 0,
-            rcode_text: "DISCOVERED".to_owned(),
-            truncated: false,
-            answers: Vec::new(),
-            authorities: Vec::new(),
-            additionals: Vec::new(),
-            records: vec![record.clone()],
-            ns_records: vec![record],
         }
     }
 }
@@ -145,19 +137,33 @@ impl JsonDnsRecord {
 ///
 /// Lower-cased FQDN with trailing dot, or `.` for an empty/root input.
 pub fn normalize_dns_name(name: &str) -> String {
+    normalize_dns_name_owned(name.to_owned())
+}
+
+/// Normalize a possibly-owned DNS name, reusing the allocation when it is
+/// already a lower-case FQDN with no surrounding whitespace.
+pub fn normalize_dns_name_owned(name: String) -> String {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." {
         return ".".to_owned();
     }
-    let mut name = if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    let already_trimmed = trimmed.len() == name.len();
+    let has_trailing_dot = trimmed.ends_with('.');
+    let has_uppercase = trimmed.bytes().any(|byte| byte.is_ascii_uppercase());
+    if already_trimmed && has_trailing_dot && !has_uppercase {
+        return name;
+    }
+    let mut normalized = if has_uppercase {
         trimmed.to_ascii_lowercase()
+    } else if already_trimmed {
+        name
     } else {
         trimmed.to_owned()
     };
-    if !name.ends_with('.') {
-        name.push('.');
+    if !has_trailing_dot {
+        normalized.push('.');
     }
-    name
+    normalized
 }
 
 /// Return the first question name in a DNS message.
@@ -195,8 +201,7 @@ pub fn hickory_name_matches(name: &Name, normalized_qname: &str) -> bool {
     if normalize_hickory_name(name) == normalized_qname {
         return true;
     }
-    Name::from_ascii(normalized_qname)
-        .is_ok_and(|expected| name == &expected)
+    Name::from_ascii(normalized_qname).is_ok_and(|expected| name == &expected)
 }
 
 /// Convert a Hickory response code to its numeric value.
@@ -419,10 +424,13 @@ pub fn answer_cname_records(message: &Message) -> Vec<(String, String)> {
 ///
 /// Normalized CNAME target from the first answer CNAME record.
 pub(crate) fn first_answer_cname_target(message: &Message) -> Option<String> {
-    message.answers.iter().find_map(|record| match &record.data {
-        RData::CNAME(cname) => Some(normalize_dns_name(&cname.to_ascii())),
-        _ => None,
-    })
+    message
+        .answers
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::CNAME(cname) => Some(normalize_dns_name(&cname.to_ascii())),
+            _ => None,
+        })
 }
 
 /// Return IPv4 A records from the answer section.
@@ -457,10 +465,13 @@ pub(crate) fn answer_a_ips_for_name<'a>(
     message: &'a Message,
     normalized_qname: &'a str,
 ) -> impl Iterator<Item = Ipv4Addr> + 'a {
-    message.answers.iter().filter_map(move |record| match &record.data {
-        RData::A(ip) if hickory_name_matches(&record.name, normalized_qname) => Some(ip.0),
-        _ => None,
-    })
+    message
+        .answers
+        .iter()
+        .filter_map(move |record| match &record.data {
+            RData::A(ip) if hickory_name_matches(&record.name, normalized_qname) => Some(ip.0),
+            _ => None,
+        })
 }
 
 /// Return whether the answer section contains the requested record type.
@@ -658,7 +669,10 @@ mod tests {
         .expect("raw-label query should encode");
         let parsed = parse_message(&payload[..len]).expect("query should parse");
         let query = parsed.queries.first().expect("query should exist");
-        assert!(hickory_name_matches(query.name(), &normalize_dns_name(";.")));
+        assert!(hickory_name_matches(
+            query.name(),
+            &normalize_dns_name(";.")
+        ));
         assert!(hickory_name_matches(query.name(), "\\;."));
         assert_eq!(question_name(&parsed), Some("\\;.".to_owned()));
     }
@@ -713,9 +727,9 @@ mod tests {
         message.add_answer(Record::from_rdata(
             Name::from_ascii("alias.example.").expect("test name should parse"),
             60,
-            RData::CNAME(
-                CNAME(Name::from_ascii("Target.EXAMPLE.").expect("test name should parse"))
-            ),
+            RData::CNAME(CNAME(
+                Name::from_ascii("Target.EXAMPLE.").expect("test name should parse"),
+            )),
         ));
 
         assert_eq!(
