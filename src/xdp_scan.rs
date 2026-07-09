@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use aya::maps::{Array as BpfArray, HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array as BpfArray, HashMap as BpfHashMap, MapData, PerCpuArray, XskMap};
 use aya::programs::{Xdp, XdpFlags as AyaXdpFlags, links::FdLink};
 use aya::{Ebpf, include_bytes_aligned};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 use netring::afxdp::{XdpMode, XdpSocketBuilder};
+use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::config::Config;
@@ -51,7 +52,7 @@ const RECURSIVE_FINAL_RETRY_ROUNDS_ENV: &str = "PUGDNS_RECURSIVE_FINAL_RETRY_ROU
 const RECURSIVE_FINAL_RETRY_COOLDOWN_MS_ENV: &str = "PUGDNS_RECURSIVE_FINAL_RETRY_COOLDOWN_MS";
 const DEFAULT_XDP_ENGINE_REQUEST_BATCH: usize = 1024;
 const BLOCKING_RESPONSE_CHANNEL_CAPACITY: usize = 16;
-const DNS_RING_META_LEN: usize = 12;
+const MAX_DNS_PAYLOAD: usize = 1500;
 const DEFAULT_DNS_RING_POLL_TIMEOUT: Duration = Duration::from_micros(500);
 const DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT: Duration = Duration::ZERO;
 const DNS_QTYPE_A: u16 = 1;
@@ -273,6 +274,7 @@ pub fn run_recursive_xdp_scan(
 
         let drained_responses = drain_xdp_responses(
             &mut runtime.rx,
+            &mut runtime.socket,
             &mut pending,
             &mut retry_history,
             writer_sender.as_ref(),
@@ -327,7 +329,7 @@ pub fn run_recursive_xdp_scan(
             continue;
         }
         if drained_responses == 0 {
-            runtime.rx.poll(poll_timeout);
+            runtime.rx.poll(&runtime.socket, poll_timeout);
         }
     }
 
@@ -678,6 +680,7 @@ fn write_xdp_query_frame(
 
 fn drain_xdp_responses(
     rx: &mut DnsRingProgram,
+    socket: &mut netring::XdpSocket,
     pending: &mut RecursivePendingMap,
     retry_history: &mut RecursiveRetryHistory,
     writer: Option<&crate::output::ResultWriterSender>,
@@ -695,7 +698,7 @@ fn drain_xdp_responses(
     let mut drained_events = 0usize;
     let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
     let mut completed_keys = Vec::new();
-    rx.drain_events(|event| {
+    rx.drain_events(socket, |event| {
         let Some(event) = event else {
             return;
         };
@@ -982,20 +985,55 @@ fn retry_due_queries(
 
 fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
     let socket = build_xdp_socket(config)?;
-    let rx = DnsRingProgram::attach(config)?;
+    let rx = DnsRingProgram::attach(config, &socket)?;
     Ok(XdpRuntime { rx, socket })
 }
 
 fn build_xdp_socket(config: &Config) -> Result<netring::XdpSocket, XdpScanError> {
     validate_source_port_window()?;
+    let tx_frame_count = xdp_frame_count();
+    let rx_prefill = u32::try_from(tx_frame_count).unwrap_or(u32::MAX);
     XdpSocketBuilder::default()
         .interface(&config.nic)
         .queue_id(config.queue_id)
         .frame_size(FRAME_SIZE)
-        .frame_count(xdp_frame_count())
-        .mode(XdpMode::Tx)
+        .frame_count(tx_frame_count.saturating_mul(2))
+        .mode(XdpMode::Custom { prefill: rx_prefill })
         .build()
         .map_err(|source| XdpScanError::Xdp(source.to_string()))
+}
+
+fn build_xdp_rx_socket(
+    config: &Config,
+    queue_id: u32,
+) -> Result<netring::XdpSocket, XdpScanError> {
+    XdpSocketBuilder::default()
+        .interface(&config.nic)
+        .queue_id(queue_id)
+        .frame_size(FRAME_SIZE)
+        .frame_count(xdp_frame_count())
+        .mode(XdpMode::Rx)
+        .build()
+        .map_err(|source| XdpScanError::Xdp(source.to_string()))
+}
+
+fn xdp_rx_queue_ids(interface: &str) -> Result<Vec<u32>, XdpScanError> {
+    let path = Path::new("/sys/class/net").join(interface).join("queues");
+    let entries = fs::read_dir(&path).map_err(|source| {
+        XdpScanError::Xdp(format!("reading RX queues from {}: {source}", path.display()))
+    })?;
+    let mut queues = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.strip_prefix("rx-").and_then(|id| id.parse::<u32>().ok()))
+        .collect::<Vec<_>>();
+    queues.sort_unstable();
+    if queues.is_empty() {
+        return Err(XdpScanError::Xdp(format!(
+            "no RX queues found for interface {interface}"
+        )));
+    }
+    Ok(queues)
 }
 
 fn xdp_frame_count() -> usize {
@@ -1081,8 +1119,8 @@ struct XdpRuntime {
 struct DnsRingProgram {
     _bpf: Ebpf,
     _link: FdLink,
-    ring: RingBuf<MapData>,
-    drops: PerCpuArray<MapData, u64>,
+    _xsks: XskMap<MapData>,
+    rx_sockets: Vec<netring::XdpSocket>,
     filtered: PerCpuArray<MapData, u64>,
     active: BpfHashMap<MapData, u32, u32>,
     active_ports: BpfArray<MapData, u32>,
@@ -1091,7 +1129,7 @@ struct DnsRingProgram {
 }
 
 impl DnsRingProgram {
-    fn attach(config: &Config) -> Result<Self, XdpScanError> {
+    fn attach(config: &Config, socket: &netring::XdpSocket) -> Result<Self, XdpScanError> {
         let mut bpf = Ebpf::load(SELECTIVE_DNS_XDP_OBJECT)
             .map_err(|source| XdpScanError::Xdp(format!("loading selective DNS XDP: {source}")))?;
         let active_filter_mode = active_filter_mode(config);
@@ -1124,16 +1162,25 @@ impl DnsRingProgram {
                     XdpScanError::Xdp(source.to_string())
                 })?
         };
-        let map = bpf
-            .take_map("events")
-            .ok_or_else(|| XdpScanError::Xdp("missing DNS ring buffer map".to_owned()))?;
-        let ring =
-            RingBuf::try_from(map).map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-        let drops_map = bpf
-            .take_map("drops")
-            .ok_or_else(|| XdpScanError::Xdp("missing DNS drop counter map".to_owned()))?;
-        let drops = PerCpuArray::try_from(drops_map)
+        let xsks_map = bpf
+            .take_map("xsks_map")
+            .ok_or_else(|| XdpScanError::Xdp("missing AF_XDP socket map".to_owned()))?;
+        let mut xsks = XskMap::try_from(xsks_map)
             .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        xsks
+            .set(config.queue_id, socket.as_raw_fd(), 0)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        let mut rx_sockets = Vec::new();
+        for queue_id in xdp_rx_queue_ids(&config.nic)? {
+            if queue_id == config.queue_id {
+                continue;
+            }
+            let rx_socket = build_xdp_rx_socket(config, queue_id)?;
+            xsks
+                .set(queue_id, rx_socket.as_raw_fd(), 0)
+                .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+            rx_sockets.push(rx_socket);
+        }
         let filtered_map = bpf
             .take_map("filtered")
             .ok_or_else(|| XdpScanError::Xdp("missing DNS filtered counter map".to_owned()))?;
@@ -1152,8 +1199,8 @@ impl DnsRingProgram {
         Ok(Self {
             _bpf: bpf,
             _link: link,
-            ring,
-            drops,
+            _xsks: xsks,
+            rx_sockets,
             filtered,
             active,
             active_ports,
@@ -1162,28 +1209,49 @@ impl DnsRingProgram {
         })
     }
 
-    fn drain_events<F>(&mut self, mut visit: F)
+    fn drain_events<F>(&mut self, socket: &mut netring::XdpSocket, mut visit: F)
     where
         F: for<'event> FnMut(Option<DnsRingEvent<'event>>),
     {
-        while let Some(event) = self.ring.next() {
-            visit(dns_event_from_ring_event(&event));
+        while let Some(batch) = socket.next_batch() {
+            for packet in &batch {
+                visit(dns_event_from_xdp_frame(packet.data()));
+            }
+        }
+        for socket in &mut self.rx_sockets {
+            while let Some(batch) = socket.next_batch() {
+                for packet in &batch {
+                    visit(dns_event_from_xdp_frame(packet.data()));
+                }
+            }
         }
     }
 
-    fn poll(&self, timeout: Duration) {
+    fn poll(&self, socket: &netring::XdpSocket, timeout: Duration) {
         let millis = if timeout == Duration::ZERO {
             0
         } else {
             timeout.as_millis().clamp(1, i32::MAX as u128) as i32
         };
-        let mut pollfd = libc::pollfd {
-            fd: self.ring.as_raw_fd(),
+        let mut pollfds = SmallVec::<[libc::pollfd; 8]>::new();
+        pollfds.push(libc::pollfd {
+            fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
-        };
+        });
+        pollfds.extend(self.rx_sockets.iter().map(|socket| libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         loop {
-            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            let result = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len().try_into().unwrap_or(libc::nfds_t::MAX),
+                    millis,
+                )
+            };
             if result >= 0 {
                 return;
             }
@@ -1194,11 +1262,19 @@ impl DnsRingProgram {
         }
     }
 
-    fn ring_drops(&self) -> u64 {
-        self.drops
-            .get(&0, 0)
-            .map(|values| values.iter().copied().sum())
-            .unwrap_or(0)
+    fn ring_drops(&self, socket: &netring::XdpSocket) -> u64 {
+        let primary = socket
+            .statistics()
+            .map(|statistics| statistics.rx_dropped)
+            .unwrap_or(0);
+        self.rx_sockets.iter().fold(primary, |drops, socket| {
+            drops.saturating_add(
+                socket
+                    .statistics()
+                    .map(|statistics| statistics.rx_dropped)
+                    .unwrap_or(0),
+            )
+        })
     }
 
     fn filtered_responses(&self) -> u64 {
@@ -1309,20 +1385,53 @@ struct DnsRingEvent<'a> {
     payload: &'a [u8],
 }
 
-fn dns_event_from_ring_event(event: &[u8]) -> Option<DnsRingEvent<'_>> {
-    if event.len() < DNS_RING_META_LEN {
+fn dns_event_from_xdp_frame(frame: &[u8]) -> Option<DnsRingEvent<'_>> {
+    const ETHERNET_HEADER_LEN: usize = 14;
+    const IPV4_MIN_HEADER_LEN: usize = 20;
+    const UDP_HEADER_LEN: usize = 8;
+
+    if frame.len() < ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + UDP_HEADER_LEN
+        || frame[12..14] != [0x08, 0x00]
+    {
         return None;
     }
-    let dest_port = u16::from_ne_bytes([event[2], event[3]]);
-    let payload_size = u16::from_ne_bytes([event[4], event[5]]) as usize;
-    let payload_end = DNS_RING_META_LEN.checked_add(payload_size)?;
-    if payload_size == 0 || payload_end > event.len() {
+    let ip = &frame[ETHERNET_HEADER_LEN..];
+    if ip[0] >> 4 != 4 || ip[9] != libc::IPPROTO_UDP as u8 {
+        return None;
+    }
+    let ip_header_len = usize::from(ip[0] & 0x0f).checked_mul(4)?;
+    if ip_header_len < IPV4_MIN_HEADER_LEN {
+        return None;
+    }
+    let udp_offset = ETHERNET_HEADER_LEN.checked_add(ip_header_len)?;
+    let udp_header_end = udp_offset.checked_add(UDP_HEADER_LEN)?;
+    if udp_header_end > frame.len() {
+        return None;
+    }
+    let udp = &frame[udp_offset..];
+    if u16::from_be_bytes([udp[0], udp[1]]) != 53 {
+        return None;
+    }
+    let dest_port = u16::from_be_bytes([udp[2], udp[3]]);
+    if !(PUGDNS_MIN_DNS_SOURCE_PORT..=PUGDNS_MAX_DNS_SOURCE_PORT).contains(&dest_port) {
+        return None;
+    }
+    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if udp_len <= UDP_HEADER_LEN {
+        return None;
+    }
+    let payload_size = udp_len - UDP_HEADER_LEN;
+    if payload_size > MAX_DNS_PAYLOAD {
+        return None;
+    }
+    let payload_end = udp_offset.checked_add(udp_len)?;
+    if payload_end > frame.len() {
         return None;
     }
     Some(DnsRingEvent {
-        source_ip: Ipv4Addr::new(event[8], event[9], event[10], event[11]),
+        source_ip: Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]),
         dest_port,
-        payload: &event[DNS_RING_META_LEN..payload_end],
+        payload: &frame[udp_header_end..payload_end],
     })
 }
 
@@ -2784,6 +2893,7 @@ fn run_xdp_engine(
         };
         engine_completions = engine_completions.saturating_add(drain_engine_responses(
             &mut runtime.rx,
+            &mut runtime.socket,
             &mut pending,
             &mut completed_keys,
             &stats,
@@ -2882,7 +2992,7 @@ fn run_xdp_engine(
         } else {
             engine_polls = engine_polls.saturating_add(1);
             if xdp_ring_poll_enabled(ring_poll_timeout) {
-                runtime.rx.poll(ring_poll_timeout);
+                runtime.rx.poll(&runtime.socket, ring_poll_timeout);
             } else {
                 std::hint::spin_loop();
             }
@@ -2890,7 +3000,7 @@ fn run_xdp_engine(
     }
     stats
         .ring_drops
-        .store(runtime.rx.ring_drops(), Ordering::Relaxed);
+        .store(runtime.rx.ring_drops(&runtime.socket), Ordering::Relaxed);
     stats
         .filtered_responses
         .store(runtime.rx.filtered_responses(), Ordering::Relaxed);
@@ -3301,6 +3411,7 @@ fn wire_response_is_deferred_negative(payload: &[u8]) -> bool {
 
 fn drain_engine_responses(
     rx: &mut DnsRingProgram,
+    socket: &mut netring::XdpSocket,
     pending: &mut EnginePendingMap,
     completed_keys: &mut Vec<EngineQueryKey>,
     stats: &XdpEngineStats,
@@ -3312,7 +3423,7 @@ fn drain_engine_responses(
     let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
     completed_keys.clear();
     let mut completed = 0u64;
-    rx.drain_events(|event| {
+    rx.drain_events(socket, |event| {
         let Some(event) = event else {
             runtime_counters.malformed_records += 1;
             return;
@@ -3807,6 +3918,77 @@ mod tests {
         servers
     }
 
+    const TEST_ETHERNET_HEADER_LEN: usize = 14;
+    const TEST_IPV4_MIN_HEADER_LEN: usize = 20;
+    const TEST_UDP_HEADER_LEN: usize = 8;
+    const TEST_SOURCE_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 53);
+
+    fn set_test_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn test_ipv4_checksum(header: &[u8]) -> u16 {
+        let mut sum = header.chunks_exact(2).fold(0u32, |sum, word| {
+            sum + u32::from(u16::from_be_bytes([word[0], word[1]]))
+        });
+        while sum > u32::from(u16::MAX) {
+            sum = (sum & u32::from(u16::MAX)) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn test_dns_payload(size: usize) -> Vec<u8> {
+        (0..size)
+            .map(|index| (index as u8).wrapping_mul(31).wrapping_add(17))
+            .collect()
+    }
+
+    fn test_dns_xdp_frame(payload: &[u8], dest_port: u16, ip_options: &[u8]) -> Vec<u8> {
+        assert_eq!(ip_options.len() % 4, 0);
+        assert!(ip_options.len() <= 40);
+
+        let ip_header_len = TEST_IPV4_MIN_HEADER_LEN + ip_options.len();
+        let udp_len = TEST_UDP_HEADER_LEN + payload.len();
+        let ip_len = ip_header_len + udp_len;
+        let unpadded_frame_len = TEST_ETHERNET_HEADER_LEN + ip_len;
+        let mut frame = vec![0u8; unpadded_frame_len.max(60)];
+
+        frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+
+        let ip_offset = TEST_ETHERNET_HEADER_LEN;
+        frame[ip_offset] = (4 << 4) | u8::try_from(ip_header_len / 4).expect("valid test IHL");
+        set_test_u16(
+            &mut frame,
+            ip_offset + 2,
+            u16::try_from(ip_len).expect("test IPv4 packet length should fit"),
+        );
+        frame[ip_offset + 8] = 64;
+        frame[ip_offset + 9] = libc::IPPROTO_UDP as u8;
+        frame[ip_offset + 12..ip_offset + 16].copy_from_slice(&TEST_SOURCE_IP.octets());
+        frame[ip_offset + 16..ip_offset + 20].copy_from_slice(&[198, 51, 100, 7]);
+        frame[ip_offset + TEST_IPV4_MIN_HEADER_LEN..ip_offset + ip_header_len]
+            .copy_from_slice(ip_options);
+        let checksum = test_ipv4_checksum(&frame[ip_offset..ip_offset + ip_header_len]);
+        set_test_u16(&mut frame, ip_offset + 10, checksum);
+
+        let udp_offset = ip_offset + ip_header_len;
+        set_test_u16(&mut frame, udp_offset, 53);
+        set_test_u16(&mut frame, udp_offset + 2, dest_port);
+        set_test_u16(
+            &mut frame,
+            udp_offset + 4,
+            u16::try_from(udp_len).expect("test UDP datagram length should fit"),
+        );
+        frame[udp_offset + TEST_UDP_HEADER_LEN..unpadded_frame_len].copy_from_slice(payload);
+        frame
+    }
+
+    fn test_udp_offset(frame: &[u8]) -> usize {
+        TEST_ETHERNET_HEADER_LEN + usize::from(frame[TEST_ETHERNET_HEADER_LEN] & 0x0f) * 4
+    }
+
     #[test]
     fn blocking_response_channel_is_bounded() {
         let channel = new_blocking_response_channel();
@@ -3912,10 +4094,183 @@ mod tests {
     }
 
     #[test]
-    fn captured_dns_replies_are_not_passed_to_kernel_stack() {
+    fn selective_dns_bpf_redirects_matches_to_the_current_queue_xsk() {
         let source = include_str!("bpf/selective_dns_xdp.c");
 
-        assert!(source.contains("bpf_ringbuf_submit(meta, 0);\n    return XDP_DROP;"));
+        assert!(source.contains("__uint(type, BPF_MAP_TYPE_XSKMAP);"));
+        assert!(source.contains("static long (*bpf_redirect_map)"));
+        assert!(source.contains("(void *)51;"));
+        assert!(source.contains(
+            "bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS)"
+        ));
+        assert!(source.contains("return XDP_PASS;"));
+        assert!(!source.contains("BPF_MAP_TYPE_RINGBUF"));
+        assert!(!source.contains("bpf_ringbuf_"));
+        assert!(!source.contains("bpf_probe_read"));
+    }
+
+    #[test]
+    fn dns_event_from_xdp_frame_preserves_payload_and_metadata_across_sizes() {
+        let cases = [
+            (1, PUGDNS_MIN_DNS_SOURCE_PORT),
+            (128, PUGDNS_MAX_DNS_SOURCE_PORT),
+            (129, PUGDNS_MIN_DNS_SOURCE_PORT),
+            (256, PUGDNS_MAX_DNS_SOURCE_PORT),
+            (257, PUGDNS_MIN_DNS_SOURCE_PORT),
+            (512, PUGDNS_MAX_DNS_SOURCE_PORT),
+            (513, PUGDNS_MIN_DNS_SOURCE_PORT),
+            (1232, PUGDNS_MAX_DNS_SOURCE_PORT),
+            (1499, PUGDNS_MIN_DNS_SOURCE_PORT),
+            (1500, PUGDNS_MAX_DNS_SOURCE_PORT),
+        ];
+
+        for (payload_size, dest_port) in cases {
+            let payload = test_dns_payload(payload_size);
+            let frame = test_dns_xdp_frame(&payload, dest_port, &[]);
+            let event = dns_event_from_xdp_frame(&frame)
+                .unwrap_or_else(|| panic!("valid {payload_size}-byte DNS payload should parse"));
+
+            assert_eq!(event.source_ip, TEST_SOURCE_IP, "payload size {payload_size}");
+            assert_eq!(event.dest_port, dest_port, "payload size {payload_size}");
+            assert_eq!(event.payload, payload.as_slice(), "payload size {payload_size}");
+        }
+    }
+
+    #[test]
+    fn dns_event_from_xdp_frame_honors_ipv4_options_when_locating_udp() {
+        let payload = test_dns_payload(257);
+        let ip_options = [1, 1, 1, 0, 0, 0, 0, 0];
+        let frame = test_dns_xdp_frame(&payload, 62_345, &ip_options);
+
+        let event = dns_event_from_xdp_frame(&frame).expect("IPv4 options frame should parse");
+
+        assert_eq!(event.source_ip, TEST_SOURCE_IP);
+        assert_eq!(event.dest_port, 62_345);
+        assert_eq!(event.payload, payload.as_slice());
+    }
+
+    #[test]
+    fn dns_event_from_xdp_frame_rejects_truncated_protocol_layers() {
+        let payload = test_dns_payload(16);
+        let frame = test_dns_xdp_frame(&payload, 61_000, &[]);
+        let options = [1, 1, 1, 0, 0, 0, 0, 0];
+        let options_frame = test_dns_xdp_frame(&payload, 61_000, &options);
+        let cases = [
+            ("ethernet header", frame[..TEST_ETHERNET_HEADER_LEN - 1].to_vec()),
+            (
+                "minimum IPv4 header",
+                frame[..TEST_ETHERNET_HEADER_LEN + TEST_IPV4_MIN_HEADER_LEN - 1].to_vec(),
+            ),
+            (
+                "IPv4 options",
+                options_frame[..TEST_ETHERNET_HEADER_LEN + TEST_IPV4_MIN_HEADER_LEN + options.len() - 1]
+                    .to_vec(),
+            ),
+            (
+                "UDP header",
+                frame[..TEST_ETHERNET_HEADER_LEN + TEST_IPV4_MIN_HEADER_LEN + TEST_UDP_HEADER_LEN - 1]
+                    .to_vec(),
+            ),
+            (
+                "UDP payload",
+                frame[..TEST_ETHERNET_HEADER_LEN
+                    + TEST_IPV4_MIN_HEADER_LEN
+                    + TEST_UDP_HEADER_LEN
+                    + payload.len()
+                    - 1]
+                    .to_vec(),
+            ),
+        ];
+
+        for (layer, truncated) in cases {
+            assert!(
+                dns_event_from_xdp_frame(&truncated).is_none(),
+                "truncated {layer} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_event_from_xdp_frame_rejects_non_dns_ipv4_udp_headers() {
+        let payload = test_dns_payload(32);
+        let valid = test_dns_xdp_frame(&payload, 61_000, &[]);
+        let udp_offset = test_udp_offset(&valid);
+
+        let mut wrong_ethertype = valid.clone();
+        wrong_ethertype[12..14].copy_from_slice(&[0x86, 0xdd]);
+        let mut wrong_version = valid.clone();
+        wrong_version[TEST_ETHERNET_HEADER_LEN] = (6 << 4) | 5;
+        let mut short_ihl = valid.clone();
+        short_ihl[TEST_ETHERNET_HEADER_LEN] = (4 << 4) | 4;
+        let mut wrong_protocol = valid.clone();
+        wrong_protocol[TEST_ETHERNET_HEADER_LEN + 9] = libc::IPPROTO_TCP as u8;
+        let mut wrong_source_port = valid.clone();
+        set_test_u16(&mut wrong_source_port, udp_offset, 54);
+        let mut dest_below_range = valid;
+        set_test_u16(
+            &mut dest_below_range,
+            udp_offset + 2,
+            PUGDNS_MIN_DNS_SOURCE_PORT - 1,
+        );
+
+        for (case, frame) in [
+            ("non-IPv4 EtherType", wrong_ethertype),
+            ("IPv6 version", wrong_version),
+            ("IHL below five words", short_ihl),
+            ("non-UDP protocol", wrong_protocol),
+            ("non-DNS source port", wrong_source_port),
+            ("destination below scanner range", dest_below_range),
+        ] {
+            assert!(
+                dns_event_from_xdp_frame(&frame).is_none(),
+                "{case} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_event_from_xdp_frame_rejects_udp_length_and_payload_boundaries() {
+        let one_byte_payload = test_dns_payload(1);
+        let mut length_under_header =
+            test_dns_xdp_frame(&one_byte_payload, PUGDNS_MIN_DNS_SOURCE_PORT, &[]);
+        let udp_offset = test_udp_offset(&length_under_header);
+        set_test_u16(
+            &mut length_under_header,
+            udp_offset + 4,
+            (TEST_UDP_HEADER_LEN - 1) as u16,
+        );
+
+        let zero_payload = test_dns_xdp_frame(&[], PUGDNS_MIN_DNS_SOURCE_PORT, &[]);
+
+        let payload = test_dns_payload(128);
+        let mut length_beyond_frame =
+            test_dns_xdp_frame(&payload, PUGDNS_MIN_DNS_SOURCE_PORT, &[]);
+        let udp_offset = test_udp_offset(&length_beyond_frame);
+        set_test_u16(
+            &mut length_beyond_frame,
+            udp_offset + 4,
+            u16::try_from(TEST_UDP_HEADER_LEN + payload.len() + 1)
+                .expect("test UDP length should fit"),
+        );
+
+        let oversized_payload = test_dns_payload(1501);
+        let oversized = test_dns_xdp_frame(
+            &oversized_payload,
+            PUGDNS_MAX_DNS_SOURCE_PORT,
+            &[],
+        );
+
+        for (case, frame) in [
+            ("UDP length under its header", length_under_header),
+            ("zero payload and UDP length equal to its header", zero_payload),
+            ("UDP length beyond the frame", length_beyond_frame),
+            ("1501-byte payload", oversized),
+        ] {
+            assert!(
+                dns_event_from_xdp_frame(&frame).is_none(),
+                "{case} should be rejected"
+            );
+        }
     }
 
     #[test]

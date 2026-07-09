@@ -49,25 +49,14 @@
 #define PUGDNS_MAX_DNS_DEST_PORT 65535
 #define PUGDNS_MAX_DNS_PAYLOAD 1500
 
-struct dns_event_meta {
-    __u16 src_port;
-    __u16 dest_port;
-    __u16 payload_size;
-    __u16 packet_size;
-    __u32 src_ip;
-};
 
 struct {
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 1 << 27);
-} events SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 1);
+    __uint(type, BPF_MAP_TYPE_XSKMAP);
+    __uint(max_entries, 256);
     __type(key, __u32);
-    __type(value, __u64);
-} drops SEC(".maps");
+    __type(value, __u32);
+} xsks_map SEC(".maps");
+
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -90,21 +79,10 @@ struct {
     __type(value, __u32);
 } active_dns_ports SEC(".maps");
 
-static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
-static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
-static void (*bpf_ringbuf_discard)(void *data, __u64 flags) = (void *)133;
-static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *src) = (void *)113;
+static long (*bpf_redirect_map)(void *map, __u64 key, __u64 flags) = (void *)51;
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 
-static const __u64 reserve_size = sizeof(struct dns_event_meta) + PUGDNS_MAX_DNS_PAYLOAD;
 
-static __always_inline void count_ring_drop(void)
-{
-    __u32 zero = 0;
-    __u64 *drop_count = bpf_map_lookup_elem(&drops, &zero);
-    if (drop_count)
-        *drop_count += 1;
-}
 
 static __always_inline void count_filtered_response(void)
 {
@@ -200,34 +178,6 @@ static __always_inline int active_port_present(struct udphdr *udp)
     return active != 0 && *active != 0;
 }
 
-static __always_inline int submit_dns_event(
-    struct iphdr *ip,
-    struct udphdr *udp,
-    void *payload,
-    __u16 payload_size,
-    __u16 packet_size)
-{
-    struct dns_event_meta *meta = bpf_ringbuf_reserve(&events, reserve_size, 0);
-    if (!meta) {
-        count_ring_drop();
-        return XDP_PASS;
-    }
-
-    meta->src_port = PUGDNS_DNS_SOURCE_PORT;
-    meta->dest_port = bpf_ntohs(udp->dest);
-    meta->payload_size = payload_size;
-    meta->packet_size = packet_size;
-    meta->src_ip = ip->saddr;
-
-    long ret = bpf_probe_read_kernel((void *)meta + sizeof(*meta), payload_size, payload);
-    if (ret < 0) {
-        bpf_ringbuf_discard(meta, 0);
-        return XDP_PASS;
-    }
-
-    bpf_ringbuf_submit(meta, 0);
-    return XDP_DROP;
-}
 
 SEC("xdp")
 int xdp_sock_prog(struct xdp_md *ctx)
@@ -250,7 +200,7 @@ int xdp_sock_prog(struct xdp_md *ctx)
             &packet_size))
         return XDP_PASS;
 
-    return submit_dns_event(ip, udp, payload, payload_size, packet_size);
+    return bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS);
 }
 
 SEC("xdp")
@@ -279,7 +229,7 @@ int xdp_sock_prog_active(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    return submit_dns_event(ip, udp, payload, payload_size, packet_size);
+    return bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS);
 }
 
 SEC("xdp")
@@ -308,7 +258,7 @@ int xdp_sock_prog_port_active(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    return submit_dns_event(ip, udp, payload, payload_size, packet_size);
+    return bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS);
 }
 
 char _license[] SEC("license") = "GPL";

@@ -725,8 +725,6 @@ dependencies = [
 [[package]]
 name = "netring"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd609e1d7702a927aad1292e4161c533981af76dccd5ebe9f97ee70290ee883f"
 dependencies = [
  "aya",
  "bitflags",
