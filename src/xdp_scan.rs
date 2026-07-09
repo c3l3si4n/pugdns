@@ -144,7 +144,7 @@ pub fn run_recursive_xdp_scan(
     }
     let mut discard_saved = 0u64;
 
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(total_domains.min(1_000_000) as usize);
     source.for_each(|domain| {
         queue.push_back(normalize_dns_name_owned(domain));
         Ok(())
