@@ -1,5 +1,6 @@
 *bpfel*
 *bpfeb*
+.vscode/
 *.txt
 !blocked-cidrs.txt
 pugdns
@@ -7,5 +8,8 @@ results.json
 results.jsonl
 *.jsonl
 metrics*.json
-perf*.data
+*.data
+*.csv
+*.log
+*.pprof
 target/

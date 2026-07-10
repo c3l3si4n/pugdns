@@ -1,5 +1,5 @@
 .git
-.vscode
+.vscode/
 pugdns
 target/
 results.json
@@ -7,6 +7,8 @@ results.jsonl
 *.jsonl
 *.pprof
 *.data
+*.csv
+*.log
 metrics*.json
 *.txt
 *bpfeb*
