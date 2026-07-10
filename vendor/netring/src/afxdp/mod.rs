@@ -55,6 +55,7 @@ pub use loader::{XdpAttachment, XdpFlags, XdpProgram, default_program};
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(feature = "af-xdp")]
 use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::thread::JoinHandleExt;
 #[cfg(feature = "af-xdp")]
 use std::time::Duration;
 #[cfg(feature = "af-xdp")]
@@ -151,6 +152,7 @@ pub struct XdpSocketBuilder {
     busy_poll_us: Option<u32>,
     prefer_busy_poll: Option<bool>,
     busy_poll_budget: Option<u16>,
+    tx_kick_worker_cpu: Option<usize>,
     #[cfg(feature = "xdp-loader")]
     attach_default: bool,
     #[cfg(feature = "xdp-loader")]
@@ -176,6 +178,7 @@ impl Default for XdpSocketBuilder {
             busy_poll_us: None,
             prefer_busy_poll: None,
             busy_poll_budget: None,
+            tx_kick_worker_cpu: None,
             #[cfg(feature = "xdp-loader")]
             attach_default: false,
             #[cfg(feature = "xdp-loader")]
@@ -259,6 +262,12 @@ impl XdpSocketBuilder {
     /// `EPERM`.
     pub fn busy_poll_budget(mut self, budget: u16) -> Self {
         self.busy_poll_budget = Some(budget);
+        self
+    }
+
+    /// Pin the persistent TX-kick worker to one Linux CPU.
+    pub fn tx_kick_worker_cpu(mut self, cpu_id: usize) -> Self {
+        self.tx_kick_worker_cpu = Some(cpu_id);
         self
     }
 
@@ -556,6 +565,7 @@ impl XdpSocketBuilder {
             fd.try_clone().map_err(Error::Io)?,
             tx_wakeup,
             self.need_wakeup,
+            self.tx_kick_worker_cpu,
         )?;
 
         #[cfg_attr(not(feature = "xdp-loader"), allow(unused_mut))]
@@ -745,6 +755,34 @@ impl TxKickHandle {
 }
 
 #[cfg(feature = "af-xdp")]
+fn set_thread_cpu_affinity(thread: &JoinHandle<()>, cpu_id: usize) -> std::io::Result<()> {
+    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    if cpu_id >= max_cpus {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("CPU {cpu_id} exceeds cpu_set_t capacity {max_cpus}"),
+        ));
+    }
+    let mut cpuset = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+        libc::CPU_SET(cpu_id, &mut cpuset);
+    }
+    let result = unsafe {
+        libc::pthread_setaffinity_np(
+            thread.as_pthread_t(),
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &cpuset,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(result))
+    }
+}
+
+#[cfg(feature = "af-xdp")]
 struct TxKickWorker {
     kick: TxKickHandle,
     thread: Option<JoinHandle<()>>,
@@ -756,6 +794,7 @@ impl TxKickWorker {
         fd: OwnedFd,
         wakeup: TxWakeupObserver,
         need_wakeup_enabled: bool,
+        tx_kick_worker_cpu: Option<usize>,
     ) -> Result<Self, Error> {
         let kick = TxKickHandle::new();
         Self::spawn_with_handle(
@@ -767,6 +806,7 @@ impl TxKickWorker {
                 )
             },
             move || !need_wakeup_enabled || wakeup.needs_wakeup(),
+            tx_kick_worker_cpu,
         )
         .map_err(Error::Io)
     }
@@ -775,6 +815,7 @@ impl TxKickWorker {
         kick: TxKickHandle,
         mut perform_kick: F,
         mut needs_wakeup: W,
+        tx_kick_worker_cpu: Option<usize>,
     ) -> std::io::Result<Self>
     where
         F: FnMut() -> Result<(), std::io::Error> + Send + 'static,
@@ -853,6 +894,13 @@ impl TxKickWorker {
                     }
                 }
             })?;
+        if let Some(cpu_id) = tx_kick_worker_cpu
+            && let Err(error) = set_thread_cpu_affinity(&thread, cpu_id)
+        {
+            kick.stop();
+            let _ = thread.join();
+            return Err(error);
+        }
         Ok(Self {
             kick,
             thread: Some(thread),
@@ -1323,7 +1371,7 @@ mod tests {
             // worker before releasing the mock ring backing allocations.
             let tx_wakeup = unsafe { tx.wakeup_observer() };
             let tx_kick =
-                TxKickWorker::spawn(fd.try_clone().unwrap(), tx_wakeup, false).unwrap();
+                TxKickWorker::spawn(fd.try_clone().unwrap(), tx_wakeup, false, None).unwrap();
             let socket = XdpSocket {
                 tx_kick: Some(tx_kick),
                 fd,
@@ -1520,6 +1568,15 @@ mod tests {
         assert_eq!(b.busy_poll_budget, None);
     }
 
+    #[test]
+    fn builder_tx_kick_worker_cpu_is_opt_in() {
+        let default = XdpSocketBuilder::default();
+        assert_eq!(default.tx_kick_worker_cpu, None);
+
+        let configured = XdpSocketBuilder::default().tx_kick_worker_cpu(3);
+        assert_eq!(configured.tx_kick_worker_cpu, Some(3));
+    }
+
 
     #[test]
     fn builder_mode_setter() {
@@ -1603,6 +1660,77 @@ mod tests {
 
     #[cfg(feature = "af-xdp")]
     #[test]
+    fn tx_kick_worker_applies_requested_cpu_affinity() {
+        let mut allowed = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        assert_eq!(
+            unsafe {
+                libc::sched_getaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    &mut allowed,
+                )
+            },
+            0
+        );
+        let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+        let cpu_id = (0..max_cpus)
+            .find(|cpu_id| unsafe { libc::CPU_ISSET(*cpu_id, &allowed) })
+            .expect("test process should have an allowed CPU");
+        let kick = TxKickHandle::new();
+        let mut worker =
+            TxKickWorker::spawn_with_handle(kick, || Ok(()), || false, Some(cpu_id))
+                .expect("affinity worker should start");
+        let mut actual = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        let result = unsafe {
+            libc::pthread_getaffinity_np(
+                worker
+                    .thread
+                    .as_ref()
+                    .expect("worker thread")
+                    .as_pthread_t(),
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &mut actual,
+            )
+        };
+        assert_eq!(result, 0);
+        let actual_cpus = (0..max_cpus)
+            .filter(|cpu_id| unsafe { libc::CPU_ISSET(*cpu_id, &actual) })
+            .collect::<Vec<_>>();
+        assert_eq!(actual_cpus, vec![cpu_id]);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_joins_after_affinity_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let signal = DropSignal(Arc::clone(&dropped));
+        let kick = TxKickHandle::new();
+        let result = TxKickWorker::spawn_with_handle(
+            kick,
+            move || {
+                let _ = &signal;
+                Ok(())
+            },
+            || false,
+            Some(std::mem::size_of::<libc::cpu_set_t>() * 8),
+        );
+        let error = result.expect_err("out-of-range affinity should fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
     fn tx_kick_worker_coalesces_requests() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1615,14 +1743,10 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
 
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            || false,
-        )
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            worker_kicks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }, || false, None)
         .expect("worker should start");
         kick.wait(first).expect("coalesced kick should finish");
 
@@ -1639,15 +1763,11 @@ mod tests {
         let generation = kick.request().expect("kick should queue");
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                started_tx.send(()).expect("test should observe kick start");
-                release_rx.recv().expect("test should release kick");
-                Ok(())
-            },
-            || false,
-        )
+        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            started_tx.send(()).expect("test should observe kick start");
+            release_rx.recv().expect("test should release kick");
+            Ok(())
+        }, || false, None)
         .expect("worker should start");
         started_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1698,18 +1818,14 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-                if call == 1 {
-                    started_tx.send(()).expect("test should observe first kick");
-                    release_rx.recv().expect("test should release first kick");
-                }
-                Ok(())
-            },
-            || false,
-        )
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                started_tx.send(()).expect("test should observe first kick");
+                release_rx.recv().expect("test should release first kick");
+            }
+            Ok(())
+        }, || false, None)
         .expect("worker should start");
 
         started_rx
@@ -1740,20 +1856,16 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-                started_tx
-                    .send(call)
-                    .expect("test should observe every kick");
-                if call == 1 {
-                    release_rx.recv().expect("test should release first kick");
-                }
-                Ok(())
-            },
-            || true,
-        )
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+            started_tx
+                .send(call)
+                .expect("test should observe every kick");
+            if call == 1 {
+                release_rx.recv().expect("test should release first kick");
+            }
+            Ok(())
+        }, || true, None)
         .expect("worker should start");
 
         assert_eq!(
@@ -1800,28 +1912,24 @@ mod tests {
         let (release_tx, release_rx) = mpsc::sync_channel(0);
 
         let first = kick.request().expect("published descriptor should queue");
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                let call = worker_syscalls.fetch_add(1, Ordering::Relaxed) + 1;
-                if call == 1 {
-                    worker_syscall_seen.store(
-                        worker_published.load(Ordering::Relaxed),
-                        Ordering::Relaxed,
-                    );
-                    started_tx.send(()).expect("test should observe first kick");
-                    release_rx.recv().expect("test should release first kick");
-                }
-                Ok(())
-            },
-            move || {
-                observer_decision_seen.store(
-                    observer_published.load(Ordering::Relaxed),
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            let call = worker_syscalls.fetch_add(1, Ordering::Relaxed) + 1;
+            if call == 1 {
+                worker_syscall_seen.store(
+                    worker_published.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
-                false
-            },
-        )
+                started_tx.send(()).expect("test should observe first kick");
+                release_rx.recv().expect("test should release first kick");
+            }
+            Ok(())
+        }, move || {
+            observer_decision_seen.store(
+                observer_published.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            false
+        }, None)
         .expect("worker should start");
 
         started_rx
@@ -1854,18 +1962,14 @@ mod tests {
         let worker_observations = Arc::clone(&observations);
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                started_tx.send(()).expect("test should observe failed kick");
-                release_rx.recv().expect("test should release failed kick");
-                Err(std::io::Error::from_raw_os_error(libc::EIO))
-            },
-            move || {
-                worker_observations.fetch_add(1, Ordering::SeqCst);
-                false
-            },
-        )
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            started_tx.send(()).expect("test should observe failed kick");
+            release_rx.recv().expect("test should release failed kick");
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }, move || {
+            worker_observations.fetch_add(1, Ordering::SeqCst);
+            false
+        }, None)
         .expect("worker should start");
 
         started_rx
@@ -1937,18 +2041,14 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-                started_tx
-                    .send(call)
-                    .expect("test should observe every kick");
-                release_rx.recv().expect("test should release every kick");
-                Ok(())
-            },
-            || true,
-        )
+        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+            started_tx
+                .send(call)
+                .expect("test should observe every kick");
+            release_rx.recv().expect("test should release every kick");
+            Ok(())
+        }, || true, None)
         .expect("worker should start");
 
         assert_eq!(

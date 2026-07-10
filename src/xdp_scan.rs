@@ -999,6 +999,49 @@ fn retry_due_queries(
     Ok(())
 }
 
+fn cpu_ids_from_affinity_set(cpuset: &libc::cpu_set_t) -> Vec<usize> {
+    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    (0..max_cpus)
+        .filter(|cpu_id| unsafe { libc::CPU_ISSET(*cpu_id, cpuset) })
+        .collect()
+}
+
+fn allowed_cpu_ids() -> Result<Vec<usize>, XdpScanError> {
+    let mut cpuset = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    let result = unsafe {
+        libc::sched_getaffinity(
+            0,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &mut cpuset,
+        )
+    };
+    if result != 0 {
+        return Err(XdpScanError::Network(format!(
+            "reading scanner CPU affinity: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let cpu_ids = cpu_ids_from_affinity_set(&cpuset);
+    if cpu_ids.is_empty() {
+        return Err(XdpScanError::Config(
+            "recursive AF_XDP requires at least one allowed CPU".to_owned(),
+        ));
+    }
+    Ok(cpu_ids)
+}
+
+fn recursive_tx_worker_cpu(
+    allowed_cpu_ids: &[usize],
+    queue_id: u32,
+) -> Result<usize, XdpScanError> {
+    if allowed_cpu_ids.is_empty() {
+        return Err(XdpScanError::Config(
+            "recursive AF_XDP requires at least one allowed CPU".to_owned(),
+        ));
+    }
+    Ok(allowed_cpu_ids[queue_id as usize % allowed_cpu_ids.len()])
+}
+
 fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
     validate_source_port_window()?;
     let mut queue_ids = xdp_rx_queue_ids(&config.nic)?;
@@ -1010,11 +1053,20 @@ fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
     } else {
         queue_ids.insert(0, config.queue_id);
     }
+    let tx_worker_cpus = if config.resolve_mode == "recursive" {
+        Some(allowed_cpu_ids()?)
+    } else {
+        None
+    };
     let mut sockets = Vec::with_capacity(queue_ids.len());
     for queue_id in queue_ids {
+        let tx_worker_cpu = tx_worker_cpus
+            .as_deref()
+            .map(|cpu_ids| recursive_tx_worker_cpu(cpu_ids, queue_id))
+            .transpose()?;
         sockets.push(QueuedXdpSocket {
             queue_id,
-            socket: build_xdp_socket(config, queue_id)?,
+            socket: build_xdp_socket(config, queue_id, tx_worker_cpu)?,
         });
     }
     let rx = DnsRingProgram::attach(config, &sockets)?;
@@ -1030,15 +1082,22 @@ fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
 fn build_xdp_socket(
     config: &Config,
     queue_id: u32,
+    tx_worker_cpu: Option<usize>,
 ) -> Result<netring::XdpSocket, XdpScanError> {
     let tx_frame_count = xdp_frame_count();
     let rx_prefill = u32::try_from(tx_frame_count).unwrap_or(u32::MAX);
-    XdpSocketBuilder::default()
+    let builder = XdpSocketBuilder::default()
         .interface(&config.nic)
         .queue_id(queue_id)
         .frame_size(FRAME_SIZE)
         .frame_count(tx_frame_count.saturating_mul(2))
-        .mode(XdpMode::Custom { prefill: rx_prefill })
+        .mode(XdpMode::Custom { prefill: rx_prefill });
+    let builder = if let Some(cpu_id) = tx_worker_cpu {
+        builder.tx_kick_worker_cpu(cpu_id)
+    } else {
+        builder
+    };
+    builder
         .build()
         .map_err(|source| XdpScanError::Xdp(source.to_string()))
 }
@@ -4691,6 +4750,30 @@ mod tests {
             sent_at: now,
             timeout_recorded: false,
         }
+    }
+
+    #[test]
+    fn recursive_worker_cpu_mapping_uses_sparse_allowed_mask() {
+        let mut cpuset = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        unsafe {
+            libc::CPU_ZERO(&mut cpuset);
+            libc::CPU_SET(2, &mut cpuset);
+            libc::CPU_SET(5, &mut cpuset);
+            libc::CPU_SET(7, &mut cpuset);
+        }
+        let cpu_ids = cpu_ids_from_affinity_set(&cpuset);
+        assert_eq!(cpu_ids, vec![2, 5, 7]);
+        assert_eq!(recursive_tx_worker_cpu(&cpu_ids, 0).unwrap(), 2);
+        assert_eq!(recursive_tx_worker_cpu(&cpu_ids, 1).unwrap(), 5);
+        assert_eq!(recursive_tx_worker_cpu(&cpu_ids, 2).unwrap(), 7);
+        assert_eq!(recursive_tx_worker_cpu(&cpu_ids, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn recursive_worker_cpu_mapping_rejects_empty_mask() {
+        let cpuset = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        assert!(cpu_ids_from_affinity_set(&cpuset).is_empty());
+        assert!(recursive_tx_worker_cpu(&[], 0).is_err());
     }
 
     #[test]
