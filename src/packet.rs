@@ -193,6 +193,14 @@ pub fn checksum(buf: &[u8]) -> u16 {
 ///
 /// Updated accumulator before folding.
 pub fn add_checksum_bytes(mut sum: u32, mut buf: &[u8]) -> u32 {
+    while buf.len() >= 8 {
+        let chunk = u64::from_be_bytes(buf[..8].try_into().expect("length checked above"));
+        sum += ((chunk >> 48) & 0xffff) as u32;
+        sum += ((chunk >> 32) & 0xffff) as u32;
+        sum += ((chunk >> 16) & 0xffff) as u32;
+        sum += (chunk & 0xffff) as u32;
+        buf = &buf[8..];
+    }
     while buf.len() >= 2 {
         sum += ((buf[0] as u32) << 8) | buf[1] as u32;
         buf = &buf[2..];
@@ -291,6 +299,134 @@ mod tests {
             udp_checksum_residue(&frame[14..34], &frame[34..frame_len]),
             0
         );
+    }
+
+    fn reference_add_checksum_bytes(mut sum: u32, bytes: &[u8]) -> u32 {
+        let mut pairs = bytes.chunks_exact(2);
+        for pair in &mut pairs {
+            sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        if let Some(byte) = pairs.remainder().first() {
+            sum += u32::from(*byte) << 8;
+        }
+        sum
+    }
+
+    fn reference_checksum_from_sum(mut sum: u32) -> u16 {
+        while sum > 0xffff {
+            sum = (sum >> 16) + (sum & 0xffff);
+        }
+        !(sum as u16)
+    }
+
+    fn reference_checksum(bytes: &[u8]) -> u16 {
+        reference_checksum_from_sum(reference_add_checksum_bytes(0, bytes))
+    }
+
+    fn reference_udp_checksum_residue(ip_header: &[u8], udp_packet: &[u8]) -> u16 {
+        let udp_len = u16::from_be_bytes([udp_packet[4], udp_packet[5]]);
+        let mut sum = reference_add_checksum_bytes(0, &ip_header[12..20]);
+        sum += u32::from(IPPROTO_UDP);
+        sum += u32::from(udp_len);
+        sum = reference_add_checksum_bytes(sum, udp_packet);
+        reference_checksum_from_sum(sum)
+    }
+
+    #[test]
+    fn checksum_wide_loop_matches_independent_reference_at_boundaries() {
+        let lengths = [0, 1, 2, 3, 7, 8, 9, 10, 15, 16, 17, 40, 41, 59, 60];
+        let initial_sums = [0, 0x1234, 0xffff];
+        for length in lengths {
+            let patterns = [
+                (0..length).map(|value| value as u8).collect::<Vec<_>>(),
+                (0..length)
+                    .map(|value| if value % 2 == 0 { 0xff } else { 0x00 })
+                    .collect::<Vec<_>>(),
+                vec![0xff; length],
+            ];
+            for bytes in patterns {
+                for initial_sum in initial_sums {
+                    let expected = reference_add_checksum_bytes(initial_sum, &bytes);
+                    let actual = add_checksum_bytes(initial_sum, &bytes);
+                    assert_eq!(
+                        actual, expected,
+                        "unfolded checksum differs for length {length}, initial {initial_sum:#x}"
+                    );
+                    assert_eq!(
+                        checksum_from_sum(actual),
+                        reference_checksum_from_sum(expected),
+                        "folded checksum differs for length {length}, initial {initial_sum:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checksum_wide_loop_matches_fixed_vectors_and_udp_zero_encoding() {
+        assert_eq!(
+            checksum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
+            0x220d
+        );
+        assert_eq!(
+            checksum(&[
+                0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7, 0x42,
+            ]),
+            0xe00c
+        );
+        assert_eq!(
+            add_checksum_bytes(0, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            0x0003_fffc
+        );
+        assert_eq!(
+            checksum(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            0
+        );
+        assert_eq!(add_checksum_bytes(0xffff, &[0x00, 0x01]), 0x0001_0000);
+        assert_eq!(checksum_from_sum(0x0001_0000), 0xfffe);
+
+        let ip_header = [0u8; IPV4_HEADER_LEN];
+        let udp_packet = [0xff, 0xde, 0, 0, 0, 8, 0, 0];
+        assert_eq!(
+            reference_checksum_from_sum(
+                reference_add_checksum_bytes(
+                    u32::from(IPPROTO_UDP) + 8,
+                    &udp_packet
+                )
+            ),
+            0
+        );
+        assert_eq!(udp_ipv4_checksum(&ip_header, &udp_packet, 8), 0xffff);
+    }
+
+    #[test]
+    fn emitted_even_and_odd_payload_packets_pass_independent_checksums() {
+        let template = PacketTemplate::new(
+            [192, 0, 2, 10],
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+        );
+        for payload in [&[0x11; 8][..], &[0x22; 9][..]] {
+            let mut frame = [0u8; 128];
+            let frame_len = template
+                .write_dns_packet(
+                    &mut frame,
+                    payload,
+                    PacketFields {
+                        dst_ip: [198, 51, 100, 53],
+                        src_port: 61_234,
+                        ip_id: 0xabcd,
+                        dns_id: 0x1234,
+                        rewrite_dns_id: false,
+                    },
+                )
+                .expect("packet should encode");
+            assert_eq!(reference_checksum(&frame[14..34]), 0);
+            assert_eq!(
+                reference_udp_checksum_residue(&frame[14..34], &frame[34..frame_len]),
+                0
+            );
+        }
     }
 
     fn udp_checksum_residue(ip_header: &[u8], udp_packet: &[u8]) -> u16 {
