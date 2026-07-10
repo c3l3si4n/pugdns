@@ -1,32 +1,27 @@
-# pugDNS
+<div align="center">
+  <img src="pug.png" alt="pugDNS logo" width="128" />
+  <h1>pugDNS</h1>
+  <p><strong>Push DNS at line rate without pushing every packet through the Linux UDP stack.</strong></p>
+</div>
 
-<p align="center">
-  <img src="pug.png" alt="pugDNS" width="520">
-</p>
+pugDNS is a high-performance bulk DNS resolver for Linux, built in **Rust** and powered by **AF_XDP** and **eBPF/XDP**. It constructs Ethernet, IPv4, UDP, and DNS packets in user space, submitting them to AF_XDP rings to bypass the standard UDP socket path. Replies are captured at the XDP layer and evaluated by a highly concurrent in-flight query engine.
 
-<p align="center">
-  <strong>Push DNS at line rate without pushing every packet through the Linux UDP stack.</strong>
-</p>
+Designed for large-scale DNS reconnaissance, pugDNS processes millions of records in seconds rather than issuing synchronous socket calls. In 1 Gbit/s benchmarks, it evaluated **115,593 names/s** with **100% response coverage** and **zero AF_XDP TX drops**.
 
-pugDNS is a Linux bulk DNS resolver built in Rust on **AF_XDP** and **eBPF/XDP**. It constructs Ethernet, IPv4, UDP, and DNS packets in user space; submits them through AF_XDP rings; captures replies at XDP; and matches them against an in-flight query engine.
-
-The result is a scanner designed for large DNS reconnaissance jobs rather than one socket call at a time. On the 1 Gbit/s benchmark host, pugDNS processed up to **115,593 names/s** with **100% response coverage** and zero AF_XDP TX drops.
-
-Use pugDNS only for infrastructure and targets you are authorized to query.
+> **Note:** Use pugDNS only for infrastructure auditing and targets you are explicitly authorized to query.
 
 ## What makes it different
 
-| | pugDNS approach |
-| :--- | :--- |
-| Packet I/O | AF_XDP rings instead of the normal UDP socket path |
-| Receive filtering | XDP admits IPv4/UDP DNS replies in pugDNS's reserved port window; unrelated traffic stays on the normal stack |
-| Packet creation | Reusable Ethernet/IP/UDP template plus direct DNS wire encoding |
-| Same-zone scans | Cached wire-format apex; only the changing leftmost label is encoded |
-| Concurrency | Bounded in-flight scheduler keyed by source port + DNS ID, not one thread or socket per name |
-| Retries | Deadline-driven retries with resolver rotation and response ownership checks |
-| Output | Dedicated bounded writer thread, 64 KiB buffering, JSONL or a parse-light names path |
-| Resolution | Fast direct/recursive transport or a built-in iterative resolver |
-| Observability | Domain, packet, byte, retry, drop, CPU, memory, cache, fanout, and XDP metrics |
+
+- **Packet I/O**: Packets travel via AF_XDP rings instead of the normal kernel UDP socket path.
+- **Receive Filtering**: XDP admits IPv4/UDP DNS replies matching pugDNS's reserved port window; all unrelated traffic stays on the normal Linux host stack.
+- **Packet Creation**: High-throughput packet assembly using reusable Ethernet/IPv4/UDP templates and direct DNS wire encoding.
+- **Same-Zone Scans**: Cached wire-format apexes; only the changing leftmost label is encoded per query.
+- **Concurrency**: Bounded in-flight scheduler keyed by source port and DNS ID, avoiding the overhead of one thread or socket per name.
+- **Retries**: Deadline-driven scheduler with automatic resolver rotation and strict response ownership checks via port, ID, and question validation.
+- **Output**: Dedicated bounded writer thread employing 64 KiB buffering with support for structured JSONL or a parse-light names-only output format.
+- **Resolution**: Supports both fast direct/recursive transport and a built-in iterative resolution engine.
+- **Observability**: Rich built-in metrics spanning domain, packet, byte, retry, drop, CPU, memory, cache, fanout, and XDP-level counters.
 
 ## Quick start
 
@@ -75,7 +70,7 @@ sudo ./pugdns \
   --metrics-file metrics.json
 ```
 
-## How it works
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -121,7 +116,7 @@ Recursive mode uses a fixed pending-slot structure indexed by DNS ID and combine
 
 Full JSON output uses the complete DNS parser and preserves answers, authority records, additionals, RCODEs, and structured records. Names mode validates the wire question and reads the response code without constructing a full DNS message. A dedicated bounded writer thread absorbs serialization and file-I/O jitter while applying backpressure instead of allowing unbounded memory growth.
 
-## Two resolver engines
+## Resolver engines
 
 ### Direct and recursive transport
 
