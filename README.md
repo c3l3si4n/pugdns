@@ -146,7 +146,7 @@ Iterative mode trades raw one-hop throughput for independence from public recurs
 
 ## Performance
 
-pugDNS was benchmarked against industry standards evaluating authoritative DNS targets on a 1 Gbit/s network boundary.
+pugDNS was benchmarked against industry standards evaluating authoritative DNS targets on a host with a 1 Gbit/s NIC.
 
 ### Throughput at a glance (500K targets)
 
