@@ -157,7 +157,7 @@ pugDNS was benchmarked against industry standards evaluating authoritative DNS t
 | | ZDNS | 40,677 | 99.9% | 12.3s | 391 MiB |
 | `microsoft.com` | **pugDNS** | **93,939** | **100.0%** | **5.3s** | 143 MiB |
 | | ZDNS | 40,884 | 99.5% | 12.2s | 383 MiB |
-| | MassDNS | 8,284 | 89.2% | 60.3s | **51 MiB** |
+| | MassDNS | 8,284 | 89.3% | 60.3s | **51 MiB** |
 
 > *pugDNS recorded zero AF_XDP TX drops across all benchmark runs, leading the 500K throughput results while maintaining complete response coverage.*
 
