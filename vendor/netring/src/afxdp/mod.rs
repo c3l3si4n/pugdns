@@ -57,6 +57,10 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::fd::{BorrowedFd, OwnedFd};
 #[cfg(feature = "af-xdp")]
 use std::time::Duration;
+#[cfg(feature = "af-xdp")]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "af-xdp")]
+use std::thread::{self, JoinHandle};
 
 #[cfg(feature = "af-xdp")]
 use ring::{CompletionRing, FillRing, RxRing, TxRing};
@@ -544,8 +548,11 @@ impl XdpSocketBuilder {
             self.shared_umem_fd,
         )?;
 
+        let tx_kick = TxKickWorker::spawn(fd.try_clone().map_err(Error::Io)?)?;
+
         #[cfg_attr(not(feature = "xdp-loader"), allow(unused_mut))]
         let mut socket = XdpSocket {
+            tx_kick: Some(tx_kick),
             fd,
             umem,
             fill,
@@ -597,6 +604,220 @@ impl XdpSocketBuilder {
     }
 }
 
+#[cfg(feature = "af-xdp")]
+#[derive(Debug, Clone, Copy)]
+struct TxKickFailure {
+    kind: std::io::ErrorKind,
+    raw_os_error: Option<i32>,
+}
+
+#[cfg(feature = "af-xdp")]
+impl TxKickFailure {
+    fn from_io(error: &std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
+        }
+    }
+
+    fn to_io(self) -> std::io::Error {
+        self.raw_os_error.map_or_else(
+            || std::io::Error::new(self.kind, "AF_XDP TX kick failed"),
+            std::io::Error::from_raw_os_error,
+        )
+    }
+}
+
+#[cfg(feature = "af-xdp")]
+#[derive(Debug, Default)]
+struct TxKickState {
+    next_generation: u64,
+    pending_generation: Option<u64>,
+    completed_generation: u64,
+    stopping: bool,
+    failure: Option<TxKickFailure>,
+}
+
+#[cfg(feature = "af-xdp")]
+#[derive(Debug, Default)]
+struct TxKickShared {
+    state: Mutex<TxKickState>,
+    requested: Condvar,
+    completed: Condvar,
+}
+
+#[cfg(feature = "af-xdp")]
+#[derive(Debug, Clone)]
+struct TxKickHandle {
+    shared: Arc<TxKickShared>,
+}
+
+#[cfg(feature = "af-xdp")]
+impl TxKickHandle {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(TxKickShared::default()),
+        }
+    }
+
+    fn request(&self) -> Result<u64, Error> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(failure) = state.failure {
+            return Err(Error::Io(failure.to_io()));
+        }
+        if state.stopping {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "AF_XDP TX kick worker is stopping",
+            )));
+        }
+        if let Some(generation) = state.pending_generation {
+            return Ok(generation);
+        }
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        state.pending_generation = Some(generation);
+        self.shared.requested.notify_one();
+        Ok(generation)
+    }
+
+    fn wait(&self, generation: u64) -> Result<(), Error> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.completed_generation < generation && state.failure.is_none() {
+            state = self
+                .shared
+                .completed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if let Some(failure) = state.failure {
+            return Err(Error::Io(failure.to_io()));
+        }
+        Ok(())
+    }
+    fn outstanding_generation(&self) -> Result<Option<u64>, Error> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(failure) = state.failure {
+            return Err(Error::Io(failure.to_io()));
+        }
+        Ok((state.completed_generation < state.next_generation)
+            .then_some(state.next_generation))
+    }
+
+
+    fn stop(&self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stopping = true;
+        self.shared.requested.notify_one();
+    }
+}
+
+#[cfg(feature = "af-xdp")]
+struct TxKickWorker {
+    kick: TxKickHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "af-xdp")]
+impl TxKickWorker {
+    fn spawn(fd: OwnedFd) -> Result<Self, Error> {
+        let kick = TxKickHandle::new();
+        Self::spawn_with_handle(kick, move || {
+            crate::syscall::sendto_kick_eintr_safe(fd.as_raw_fd(), libc::MSG_DONTWAIT)
+        })
+        .map_err(Error::Io)
+    }
+
+    fn spawn_with_handle<F>(kick: TxKickHandle, mut perform_kick: F) -> std::io::Result<Self>
+    where
+        F: FnMut() -> Result<(), std::io::Error> + Send + 'static,
+    {
+        let worker_kick = kick.clone();
+        let thread = thread::Builder::new()
+            .name("netring-xdp-tx-kick".to_owned())
+            .spawn(move || {
+                loop {
+                    let generation = {
+                        let mut state = worker_kick
+                            .shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while state.pending_generation.is_none() && !state.stopping {
+                            state = worker_kick
+                                .shared
+                                .requested
+                                .wait(state)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        match state.pending_generation.take() {
+                            Some(generation) => generation,
+                            None => break,
+                        }
+                    };
+
+                    let result = perform_kick();
+                    let mut state = worker_kick
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.completed_generation = generation;
+                    if let Err(error) = result {
+                        state.failure.get_or_insert_with(|| TxKickFailure::from_io(&error));
+                    }
+                    worker_kick.shared.completed.notify_all();
+                }
+            })?;
+        Ok(Self {
+            kick,
+            thread: Some(thread),
+        })
+    }
+
+    fn request(&self) -> Result<u64, Error> {
+        self.kick.request()
+    }
+
+    fn wait(&self, generation: u64) -> Result<(), Error> {
+        self.kick.wait(generation)
+    }
+    fn outstanding_generation(&self) -> Result<Option<u64>, Error> {
+        self.kick.outstanding_generation()
+    }
+
+
+    fn shutdown(&mut self) {
+        self.kick.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(feature = "af-xdp")]
+impl std::fmt::Debug for TxKickWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxKickWorker").finish_non_exhaustive()
+    }
+}
+
 // ── XdpSocket ────────────────────────────────────────────────────────────
 
 /// AF_XDP socket handle.
@@ -614,6 +835,8 @@ impl XdpSocketBuilder {
 /// assert_sync::<netring::XdpSocket>();
 /// ```
 pub struct XdpSocket {
+    #[cfg(feature = "af-xdp")]
+    tx_kick: Option<TxKickWorker>,
     #[cfg(feature = "af-xdp")]
     fd: OwnedFd,
     #[cfg(feature = "af-xdp")]
@@ -849,23 +1072,43 @@ impl XdpSocket {
         Ok(true)
     }
 
-    /// Flush pending TX frames by waking the kernel.
+    /// Request a non-blocking TX flush.
     ///
-    /// When the socket was bound with `XDP_USE_NEED_WAKEUP` (the default), the
-    /// kernel sets a flag in the TX ring whenever it actually needs a kick;
-    /// we honor that and skip the syscall otherwise. For sockets bound without
-    /// the flag, `needs_wakeup()` always returns false — we still kick.
-    ///
-    /// Uses `sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0)`.
-    /// `MSG_DONTWAIT` is **mandatory** — kernel returns `EOPNOTSUPP` without it.
-    /// EINTR is retried; transient `EAGAIN`/`ENOBUFS` are reported as success.
+    /// The persistent per-socket worker coalesces requests that have not
+    /// started yet. Descriptor publication in [`send`](Self::send) happens
+    /// before this request is made, and the worker observes the request
+    /// through a mutex handoff before issuing the kick syscall.
     #[cfg(feature = "af-xdp")]
-    pub fn flush(&self) -> Result<(), Error> {
+    pub fn flush_nonblocking(&self) -> Result<(), Error> {
         if self.need_wakeup_enabled && !self.tx.needs_wakeup() {
             return Ok(());
         }
-        crate::syscall::sendto_kick_eintr_safe(self.fd.as_raw_fd(), libc::MSG_DONTWAIT)
-            .map_err(Error::Io)
+        self.tx_kick
+            .as_ref()
+            .expect("live AF_XDP socket has a TX kick worker")
+            .request()
+            .map(|_| ())
+    }
+
+    /// Flush pending TX frames and wait for the kick to finish.
+    ///
+    /// Use this synchronous form for TX-ring backpressure. Normal fill passes
+    /// should use [`flush_nonblocking`](Self::flush_nonblocking) so encoding
+    /// and RX draining can overlap the generic AF_XDP transmit syscall.
+    #[cfg(feature = "af-xdp")]
+    pub fn flush(&self) -> Result<(), Error> {
+        let worker = self
+            .tx_kick
+            .as_ref()
+            .expect("live AF_XDP socket has a TX kick worker");
+        if let Some(generation) = worker.outstanding_generation()? {
+            return worker.wait(generation);
+        }
+        if self.need_wakeup_enabled && !self.tx.needs_wakeup() {
+            return Ok(());
+        }
+        let generation = worker.request()?;
+        worker.wait(generation)
     }
 
     /// Poll for readability (incoming packets) with a timeout.
@@ -937,6 +1180,21 @@ impl XdpSocket {
 }
 
 #[cfg(feature = "af-xdp")]
+impl Drop for XdpSocket {
+    fn drop(&mut self) {
+        let should_kick = !self.need_wakeup_enabled || self.tx.needs_wakeup();
+        if let Some(worker) = self.tx_kick.as_ref()
+            && should_kick
+        {
+            let _ = worker.request();
+        }
+        if let Some(mut worker) = self.tx_kick.take() {
+            worker.shutdown();
+        }
+    }
+}
+
+#[cfg(feature = "af-xdp")]
 impl AsFd for XdpSocket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
@@ -988,12 +1246,15 @@ mod tests {
 
             let (fd, peer) = UnixStream::pair().unwrap();
             drop(peer);
+            let fd: OwnedFd = fd.into();
+            let tx_kick = TxKickWorker::spawn(fd.try_clone().unwrap()).unwrap();
             let (fill, fill_memory) = FillRing::mock(fill_size);
             let (rx, rx_memory) = RxRing::mock(rx_size);
             let (tx, tx_memory) = TxRing::mock(16);
             let (comp, comp_memory) = CompletionRing::mock(8);
             let socket = XdpSocket {
-                fd: fd.into(),
+                tx_kick: Some(tx_kick),
+                fd,
                 umem: Umem::new(2048, frame_count).unwrap(),
                 fill,
                 rx,
@@ -1266,4 +1527,68 @@ mod tests {
             64
         );
     }
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_coalesces_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let worker_kicks = Arc::clone(&kicks);
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        let second = kick.request().expect("second kick should coalesce");
+        let third = kick.request().expect("third kick should coalesce");
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+
+        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            worker_kicks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .expect("worker should start");
+        kick.wait(first).expect("coalesced kick should finish");
+
+        assert_eq!(kicks.load(Ordering::SeqCst), 1);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_drains_before_shutdown() {
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let generation = kick.request().expect("kick should queue");
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
+            started_tx.send(()).expect("test should observe kick start");
+            release_rx.recv().expect("test should release kick");
+            Ok(())
+        })
+        .expect("worker should start");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued kick should start");
+
+        let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(0);
+        let shutdown_thread = thread::spawn(move || {
+            let mut worker = worker;
+            worker.shutdown();
+            shutdown_tx.send(()).expect("test should observe shutdown");
+        });
+        assert!(matches!(
+            shutdown_rx.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        release_tx.send(()).expect("kick should be released");
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown should wait for the queued kick");
+        shutdown_thread.join().expect("shutdown thread should join");
+        kick.wait(generation)
+            .expect("queued kick should complete before shutdown");
+    }
+
 }

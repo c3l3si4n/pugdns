@@ -220,7 +220,7 @@ pub fn run_recursive_xdp_scan(
             let server = nameservers[selected_resolver];
             runtime.rx.activate_query(source_port, dns_id)?;
             let sent = match send_xdp_query(
-                &mut runtime.socket,
+                &mut runtime,
                 &template,
                 &mut payload,
                 &mut frame,
@@ -270,14 +270,11 @@ pub fn run_recursive_xdp_scan(
                 break;
             }
         }
-        runtime
-            .socket
-            .flush()
-            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
+        runtime.flush_recursive_touched()?;
 
         let drained_responses = drain_xdp_responses(
             &mut runtime.rx,
-            &mut runtime.socket,
+            &mut runtime.sockets,
             &mut pending,
             &mut retry_history,
             writer_sender.as_ref(),
@@ -293,8 +290,7 @@ pub fn run_recursive_xdp_scan(
         )?;
         retry_due_queries(
             config,
-            &mut runtime.socket,
-            &mut runtime.rx,
+            &mut runtime,
             &template,
             &nameservers,
             &mut payload,
@@ -333,7 +329,7 @@ pub fn run_recursive_xdp_scan(
             continue;
         }
         if drained_responses == 0 {
-            runtime.rx.poll(&runtime.socket, poll_timeout);
+            runtime.rx.poll(&runtime.sockets, poll_timeout);
         }
     }
 
@@ -581,7 +577,7 @@ fn build_same_apex_encoder(queue: &[String]) -> Option<SameApexQueryEncoder> {
 
 #[expect(clippy::too_many_arguments)]
 fn send_xdp_query(
-    socket: &mut netring::XdpSocket,
+    runtime: &mut XdpRuntime,
     template: &PacketTemplate,
     payload: &mut [u8],
     frame: &mut [u8],
@@ -608,19 +604,7 @@ fn send_xdp_query(
         edns_enabled,
         same_apex_encoder,
     )?;
-    let queued = socket
-        .send(&frame[..frame_len])
-        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-    if queued {
-        return Ok(Some(frame_len));
-    }
-    socket
-        .flush()
-        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-    let queued = socket
-        .send(&frame[..frame_len])
-        .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-    if queued {
+    if runtime.send_recursive_frame(&frame[..frame_len])? {
         Ok(Some(frame_len))
     } else {
         Ok(None)
@@ -684,7 +668,7 @@ fn write_xdp_query_frame(
 
 fn drain_xdp_responses(
     rx: &mut DnsRingProgram,
-    socket: &mut netring::XdpSocket,
+    sockets: &mut [QueuedXdpSocket],
     pending: &mut RecursivePendingMap,
     retry_history: &mut RecursiveRetryHistory,
     writer: Option<&crate::output::ResultWriterSender>,
@@ -702,17 +686,15 @@ fn drain_xdp_responses(
     let mut drained_events = 0usize;
     let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
     let mut completed_keys = Vec::new();
-    rx.drain_events(socket, |event| {
+    rx.drain_events(sockets, |event| {
         let Some(event) = event else {
             return;
         };
         drained_events = drained_events.saturating_add(1);
         let payload = event.payload;
-        if payload.len() < 2 {
+        let Some(key) = recursive_event_key(&event) else {
             return;
-        }
-        let dns_id = u16::from_be_bytes([payload[0], payload[1]]);
-        let key = active_query_key(event.dest_port, dns_id);
+        };
         let Some(query) = pending.remove(&key) else {
             return;
         };
@@ -898,8 +880,7 @@ fn refresh_recursive_retry_due(
 #[expect(clippy::too_many_arguments)]
 fn retry_due_queries(
     config: &Config,
-    socket: &mut netring::XdpSocket,
-    rx: &mut DnsRingProgram,
+    runtime: &mut XdpRuntime,
     template: &PacketTemplate,
     nameservers: &[Ipv4Addr],
     payload: &mut [u8],
@@ -943,7 +924,9 @@ fn retry_due_queries(
             let removed = pending.remove(&key);
             retry_history.remove(&key);
             if let Some(query) = removed {
-                rx.deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
+                runtime
+                    .rx
+                    .deactivate_query(engine_key_source_port(key), engine_key_dns_id(key));
                 counters.failed += 1;
                 counters.failed_timeout += 1;
                 counters.processed += 1;
@@ -970,7 +953,7 @@ fn retry_due_queries(
         );
         let server = nameservers[next_server_index];
         let sent = send_xdp_query(
-            socket,
+            runtime,
             template,
             payload,
             frame,
@@ -1007,40 +990,51 @@ fn retry_due_queries(
             query.due = Instant::now() + DEFAULT_DNS_RING_POLL_TIMEOUT;
         }
     }
+    runtime.flush_recursive_touched()?;
     refresh_recursive_retry_due(next_retry_due, pending);
     Ok(())
 }
 
 fn build_xdp_runtime(config: &Config) -> Result<XdpRuntime, XdpScanError> {
-    let socket = build_xdp_socket(config)?;
-    let rx = DnsRingProgram::attach(config, &socket)?;
-    Ok(XdpRuntime { rx, socket })
+    validate_source_port_window()?;
+    let mut queue_ids = xdp_rx_queue_ids(&config.nic)?;
+    if let Some(primary_index) = queue_ids
+        .iter()
+        .position(|queue_id| *queue_id == config.queue_id)
+    {
+        queue_ids.rotate_left(primary_index);
+    } else {
+        queue_ids.insert(0, config.queue_id);
+    }
+    let mut sockets = Vec::with_capacity(queue_ids.len());
+    for queue_id in queue_ids {
+        sockets.push(QueuedXdpSocket {
+            queue_id,
+            socket: build_xdp_socket(config, queue_id)?,
+        });
+    }
+    let rx = DnsRingProgram::attach(config, &sockets)?;
+    let recursive_tx_touched = vec![false; sockets.len()];
+    Ok(XdpRuntime {
+        rx,
+        sockets,
+        recursive_tx_cursor: 0,
+        recursive_tx_touched,
+    })
 }
 
-fn build_xdp_socket(config: &Config) -> Result<netring::XdpSocket, XdpScanError> {
-    validate_source_port_window()?;
+fn build_xdp_socket(
+    config: &Config,
+    queue_id: u32,
+) -> Result<netring::XdpSocket, XdpScanError> {
     let tx_frame_count = xdp_frame_count();
     let rx_prefill = u32::try_from(tx_frame_count).unwrap_or(u32::MAX);
     XdpSocketBuilder::default()
         .interface(&config.nic)
-        .queue_id(config.queue_id)
+        .queue_id(queue_id)
         .frame_size(FRAME_SIZE)
         .frame_count(tx_frame_count.saturating_mul(2))
         .mode(XdpMode::Custom { prefill: rx_prefill })
-        .build()
-        .map_err(|source| XdpScanError::Xdp(source.to_string()))
-}
-
-fn build_xdp_rx_socket(
-    config: &Config,
-    queue_id: u32,
-) -> Result<netring::XdpSocket, XdpScanError> {
-    XdpSocketBuilder::default()
-        .interface(&config.nic)
-        .queue_id(queue_id)
-        .frame_size(FRAME_SIZE)
-        .frame_count(xdp_frame_count())
-        .mode(XdpMode::Rx)
         .build()
         .map_err(|source| XdpScanError::Xdp(source.to_string()))
 }
@@ -1139,16 +1133,118 @@ fn requeue_recursive_final_retries(
     }
 }
 
+struct QueuedXdpSocket {
+    queue_id: u32,
+    socket: netring::XdpSocket,
+}
+
+trait RecursiveTxQueue {
+    fn try_send_recursive(&mut self, frame: &[u8]) -> Result<bool, XdpScanError>;
+    fn request_recursive_flush(&self) -> Result<(), XdpScanError>;
+    fn flush_recursive_and_wait(&self) -> Result<(), XdpScanError>;
+}
+
+impl RecursiveTxQueue for QueuedXdpSocket {
+    fn try_send_recursive(&mut self, frame: &[u8]) -> Result<bool, XdpScanError> {
+        self.socket
+            .send(frame)
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))
+    }
+
+    fn request_recursive_flush(&self) -> Result<(), XdpScanError> {
+        self.socket
+            .flush_nonblocking()
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))
+    }
+
+    fn flush_recursive_and_wait(&self) -> Result<(), XdpScanError> {
+        self.socket
+            .flush()
+            .map_err(|source| XdpScanError::Xdp(source.to_string()))
+    }
+}
+
+fn submit_recursive_frame<Q: RecursiveTxQueue>(
+    queues: &mut [Q],
+    next_queue: &mut usize,
+    touched: &mut [bool],
+    frame: &[u8],
+) -> Result<bool, XdpScanError> {
+    if queues.is_empty() {
+        return Err(XdpScanError::Config(
+            "recursive AF_XDP TX requires at least one active queue".to_owned(),
+        ));
+    }
+    debug_assert_eq!(queues.len(), touched.len());
+    let queue_index = *next_queue % queues.len();
+    *next_queue = (queue_index + 1) % queues.len();
+    if queues[queue_index].try_send_recursive(frame)? {
+        touched[queue_index] = true;
+        return Ok(true);
+    }
+
+    queues[queue_index].flush_recursive_and_wait()?;
+    touched[queue_index] = false;
+    let queued = queues[queue_index].try_send_recursive(frame)?;
+    touched[queue_index] = queued;
+    Ok(queued)
+}
+
+fn flush_touched_recursive_queues<Q: RecursiveTxQueue>(
+    queues: &[Q],
+    touched: &mut [bool],
+) -> Result<(), XdpScanError> {
+    debug_assert_eq!(queues.len(), touched.len());
+    for (queue, touched) in queues.iter().zip(touched.iter_mut()) {
+        if !*touched {
+            continue;
+        }
+        queue.request_recursive_flush()?;
+        *touched = false;
+    }
+    Ok(())
+}
+
+fn for_each_recursive_queue<Q, F>(queues: &mut [Q], mut visit: F)
+where
+    F: FnMut(&mut Q),
+{
+    for queue in queues {
+        visit(queue);
+    }
+}
+
+fn recursive_event_key(event: &DnsRingEvent<'_>) -> Option<EngineQueryKey> {
+    let dns_id = u16::from_be_bytes([*event.payload.first()?, *event.payload.get(1)?]);
+    Some(active_query_key(event.dest_port, dns_id))
+}
+
 struct XdpRuntime {
     rx: DnsRingProgram,
-    socket: netring::XdpSocket,
+    sockets: Vec<QueuedXdpSocket>,
+    recursive_tx_cursor: usize,
+    recursive_tx_touched: Vec<bool>,
+}
+
+impl XdpRuntime {
+    fn send_recursive_frame(&mut self, frame: &[u8]) -> Result<bool, XdpScanError> {
+        submit_recursive_frame(
+            &mut self.sockets,
+            &mut self.recursive_tx_cursor,
+            &mut self.recursive_tx_touched,
+            frame,
+        )
+    }
+
+    fn flush_recursive_touched(&mut self) -> Result<(), XdpScanError> {
+        flush_touched_recursive_queues(&self.sockets, &mut self.recursive_tx_touched)
+    }
 }
 
 struct DnsRingProgram {
     _bpf: Ebpf,
     _link: FdLink,
     _xsks: XskMap<MapData>,
-    rx_sockets: Vec<netring::XdpSocket>,
     filtered: PerCpuArray<MapData, u64>,
     active: BpfHashMap<MapData, u32, u32>,
     active_ports: BpfArray<MapData, u32>,
@@ -1157,7 +1253,7 @@ struct DnsRingProgram {
 }
 
 impl DnsRingProgram {
-    fn attach(config: &Config, socket: &netring::XdpSocket) -> Result<Self, XdpScanError> {
+    fn attach(config: &Config, sockets: &[QueuedXdpSocket]) -> Result<Self, XdpScanError> {
         let mut bpf = Ebpf::load(SELECTIVE_DNS_XDP_OBJECT)
             .map_err(|source| XdpScanError::Xdp(format!("loading selective DNS XDP: {source}")))?;
         let active_filter_mode = active_filter_mode(config);
@@ -1195,19 +1291,10 @@ impl DnsRingProgram {
             .ok_or_else(|| XdpScanError::Xdp("missing AF_XDP socket map".to_owned()))?;
         let mut xsks = XskMap::try_from(xsks_map)
             .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-        xsks
-            .set(config.queue_id, socket.as_raw_fd(), 0)
-            .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-        let mut rx_sockets = Vec::new();
-        for queue_id in xdp_rx_queue_ids(&config.nic)? {
-            if queue_id == config.queue_id {
-                continue;
-            }
-            let rx_socket = build_xdp_rx_socket(config, queue_id)?;
+        for queued in sockets {
             xsks
-                .set(queue_id, rx_socket.as_raw_fd(), 0)
+                .set(queued.queue_id, queued.socket.as_raw_fd(), 0)
                 .map_err(|source| XdpScanError::Xdp(source.to_string()))?;
-            rx_sockets.push(rx_socket);
         }
         let filtered_map = bpf
             .take_map("filtered")
@@ -1228,7 +1315,6 @@ impl DnsRingProgram {
             _bpf: bpf,
             _link: link,
             _xsks: xsks,
-            rx_sockets,
             filtered,
             active,
             active_ports,
@@ -1237,38 +1323,28 @@ impl DnsRingProgram {
         })
     }
 
-    fn drain_events<F>(&mut self, socket: &mut netring::XdpSocket, mut visit: F)
+    fn drain_events<F>(&mut self, sockets: &mut [QueuedXdpSocket], mut visit: F)
     where
         F: for<'event> FnMut(Option<DnsRingEvent<'event>>),
     {
-        while let Some(batch) = socket.next_batch() {
-            for packet in &batch {
-                visit(dns_event_from_xdp_frame(packet.data()));
-            }
-        }
-        for socket in &mut self.rx_sockets {
-            while let Some(batch) = socket.next_batch() {
+        for_each_recursive_queue(sockets, |queued| {
+            while let Some(batch) = queued.socket.next_batch() {
                 for packet in &batch {
                     visit(dns_event_from_xdp_frame(packet.data()));
                 }
             }
-        }
+        });
     }
 
-    fn poll(&self, socket: &netring::XdpSocket, timeout: Duration) {
+    fn poll(&self, sockets: &[QueuedXdpSocket], timeout: Duration) {
         let millis = if timeout == Duration::ZERO {
             0
         } else {
             timeout.as_millis().clamp(1, i32::MAX as u128) as i32
         };
         let mut pollfds = SmallVec::<[libc::pollfd; 8]>::new();
-        pollfds.push(libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pollfds.extend(self.rx_sockets.iter().map(|socket| libc::pollfd {
-            fd: socket.as_raw_fd(),
+        pollfds.extend(sockets.iter().map(|queued| libc::pollfd {
+            fd: queued.socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         }));
@@ -1290,14 +1366,11 @@ impl DnsRingProgram {
         }
     }
 
-    fn ring_drops(&self, socket: &netring::XdpSocket) -> u64 {
-        let primary = socket
-            .statistics()
-            .map(|statistics| statistics.rx_dropped)
-            .unwrap_or(0);
-        self.rx_sockets.iter().fold(primary, |drops, socket| {
+    fn ring_drops(&self, sockets: &[QueuedXdpSocket]) -> u64 {
+        sockets.iter().fold(0, |drops, queued| {
             drops.saturating_add(
-                socket
+                queued
+                    .socket
                     .statistics()
                     .map(|statistics| statistics.rx_dropped)
                     .unwrap_or(0),
@@ -2875,7 +2948,7 @@ fn run_xdp_engine(
                         None
                     };
                     let tx_drops = submit_xdp_engine_request(
-                        &mut runtime.socket,
+                        &mut runtime.sockets[0].socket,
                         &mut runtime.rx,
                         &template,
                         &mut payload,
@@ -2913,7 +2986,7 @@ fn run_xdp_engine(
         }
 
         engine_pending_high_water = engine_pending_high_water.max(pending.len());
-        let _ = runtime.socket.flush();
+        let _ = runtime.sockets[0].socket.flush_nonblocking();
         let drain_started = if timings_enabled {
             Some(Instant::now())
         } else {
@@ -2921,7 +2994,7 @@ fn run_xdp_engine(
         };
         engine_completions = engine_completions.saturating_add(drain_engine_responses(
             &mut runtime.rx,
-            &mut runtime.socket,
+            &mut runtime.sockets,
             &mut pending,
             &mut completed_keys,
             &stats,
@@ -2959,7 +3032,7 @@ fn run_xdp_engine(
         }
         if hedge_delay > Duration::ZERO {
             engine_tx_drops = engine_tx_drops.saturating_add(send_due_hedges(
-                &mut runtime.socket,
+                &mut runtime.sockets[0].socket,
                 &mut runtime.rx,
                 &template,
                 &mut payload,
@@ -2970,7 +3043,7 @@ fn run_xdp_engine(
                 &mut next_ip_id,
                 hedge_delay,
             ));
-            let _ = runtime.socket.flush();
+            let _ = runtime.sockets[0].socket.flush_nonblocking();
         }
         engine_pending_high_water = engine_pending_high_water.max(pending.len());
 
@@ -2987,7 +3060,7 @@ fn run_xdp_engine(
                         None
                     };
                     let tx_drops = submit_xdp_engine_request(
-                        &mut runtime.socket,
+                        &mut runtime.sockets[0].socket,
                         &mut runtime.rx,
                         &template,
                         &mut payload,
@@ -3020,7 +3093,7 @@ fn run_xdp_engine(
         } else {
             engine_polls = engine_polls.saturating_add(1);
             if xdp_ring_poll_enabled(ring_poll_timeout) {
-                runtime.rx.poll(&runtime.socket, ring_poll_timeout);
+                runtime.rx.poll(&runtime.sockets, ring_poll_timeout);
             } else {
                 std::hint::spin_loop();
             }
@@ -3028,7 +3101,7 @@ fn run_xdp_engine(
     }
     stats
         .ring_drops
-        .store(runtime.rx.ring_drops(&runtime.socket), Ordering::Relaxed);
+        .store(runtime.rx.ring_drops(&runtime.sockets), Ordering::Relaxed);
     stats
         .filtered_responses
         .store(runtime.rx.filtered_responses(), Ordering::Relaxed);
@@ -3439,7 +3512,7 @@ fn wire_response_is_deferred_negative(payload: &[u8]) -> bool {
 
 fn drain_engine_responses(
     rx: &mut DnsRingProgram,
-    socket: &mut netring::XdpSocket,
+    sockets: &mut [QueuedXdpSocket],
     pending: &mut EnginePendingMap,
     completed_keys: &mut Vec<EngineQueryKey>,
     stats: &XdpEngineStats,
@@ -3451,7 +3524,7 @@ fn drain_engine_responses(
     let deactivate_completed = rx.active_filter_mode != ActiveFilterMode::None;
     completed_keys.clear();
     let mut completed = 0u64;
-    rx.drain_events(socket, |event| {
+    rx.drain_events(sockets, |event| {
         let Some(event) = event else {
             runtime_counters.malformed_records += 1;
             return;
@@ -4714,6 +4787,143 @@ mod tests {
         include_recursive_retry_due(&mut next_retry_due, final_round_due);
         pending.insert(2, final_round_query);
         assert_eq!(next_retry_due, Some(final_round_due));
+    }
+
+    #[derive(Default)]
+    struct FakeRecursiveTxQueue {
+        send_results: VecDeque<bool>,
+        attempted_frames: Vec<Vec<u8>>,
+        nonblocking_flushes: std::cell::Cell<usize>,
+        synchronous_flushes: std::cell::Cell<usize>,
+        events: RefCell<Vec<&'static str>>,
+    }
+
+    impl RecursiveTxQueue for FakeRecursiveTxQueue {
+        fn try_send_recursive(&mut self, frame: &[u8]) -> Result<bool, XdpScanError> {
+            self.events.borrow_mut().push("send");
+            self.attempted_frames.push(frame.to_vec());
+            Ok(self.send_results.pop_front().unwrap_or(true))
+        }
+
+        fn request_recursive_flush(&self) -> Result<(), XdpScanError> {
+            self.events.borrow_mut().push("request_flush");
+            self.nonblocking_flushes
+                .set(self.nonblocking_flushes.get() + 1);
+            Ok(())
+        }
+
+        fn flush_recursive_and_wait(&self) -> Result<(), XdpScanError> {
+            self.events.borrow_mut().push("wait_for_flush");
+            self.synchronous_flushes
+                .set(self.synchronous_flushes.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn recursive_tx_pool_round_robins_across_active_queues() {
+        let mut queues = std::array::from_fn::<_, 4, _>(|_| FakeRecursiveTxQueue::default());
+        let mut next_queue = 0;
+        let mut touched = [false; 4];
+
+        for frame_id in 0u8..8 {
+            assert!(
+                submit_recursive_frame(
+                    &mut queues,
+                    &mut next_queue,
+                    &mut touched,
+                    &[frame_id],
+                )
+                .expect("frame should queue")
+            );
+        }
+
+        assert_eq!(queues[0].attempted_frames, [vec![0], vec![4]]);
+        assert_eq!(queues[1].attempted_frames, [vec![1], vec![5]]);
+        assert_eq!(queues[2].attempted_frames, [vec![2], vec![6]]);
+        assert_eq!(queues[3].attempted_frames, [vec![3], vec![7]]);
+        assert_eq!(next_queue, 0);
+        assert_eq!(touched, [true; 4]);
+    }
+
+    #[test]
+    fn recursive_tx_pool_flushes_only_touched_queues() {
+        let queues = std::array::from_fn::<_, 4, _>(|_| FakeRecursiveTxQueue::default());
+        let mut touched = [true, false, true, false];
+
+        flush_touched_recursive_queues(&queues, &mut touched)
+            .expect("touched queues should request a flush");
+
+        assert_eq!(
+            queues.map(|queue| queue.nonblocking_flushes.get()),
+            [1, 0, 1, 0]
+        );
+        assert_eq!(touched, [false; 4]);
+    }
+
+    #[test]
+    fn recursive_tx_full_waits_then_retries_frame_once() {
+        let mut queues = [FakeRecursiveTxQueue {
+            send_results: VecDeque::from([false, false, true]),
+            ..FakeRecursiveTxQueue::default()
+        }];
+        let mut next_queue = 0;
+        let mut touched = [false];
+        let frame = [0x5a, 0xa5];
+
+        let queued = submit_recursive_frame(
+            &mut queues,
+            &mut next_queue,
+            &mut touched,
+            &frame,
+        )
+        .expect("ring-full retry should not error");
+
+        assert!(!queued);
+        assert_eq!(queues[0].attempted_frames, [frame.to_vec(), frame.to_vec()]);
+        assert_eq!(queues[0].synchronous_flushes.get(), 1);
+        assert_eq!(
+            queues[0].events.borrow().as_slice(),
+            ["send", "wait_for_flush", "send"]
+        );
+        assert_eq!(queues[0].send_results, VecDeque::from([true]));
+        assert!(!touched[0]);
+    }
+
+    #[test]
+    fn recursive_response_from_any_queue_completes_pending_once() {
+        let source_port = PUGDNS_MIN_DNS_SOURCE_PORT + 17;
+        let dns_id = 0x1234;
+        let key = active_query_key(source_port, dns_id);
+        let mut pending =
+            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+        pending.insert(key, recursive_test_query(0, 0));
+        let payload = dns_id.to_be_bytes();
+        let response = test_dns_xdp_frame(&payload, source_port, &[]);
+        let mut response_queues = [
+            Vec::<Vec<u8>>::new(),
+            Vec::new(),
+            vec![response.clone()],
+            vec![response],
+        ];
+        let mut completed = 0;
+
+        for_each_recursive_queue(&mut response_queues, |queue| {
+            for frame in queue.drain(..) {
+                let Some(event) = dns_event_from_xdp_frame(&frame) else {
+                    continue;
+                };
+                let Some(response_key) = recursive_event_key(&event) else {
+                    continue;
+                };
+                if pending.remove(&response_key).is_some() {
+                    completed += 1;
+                }
+            }
+        });
+
+        assert_eq!(completed, 1);
+        assert!(pending.is_empty());
     }
 
 }
