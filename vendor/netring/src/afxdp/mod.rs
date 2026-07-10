@@ -805,18 +805,6 @@ impl TxKickWorker {
                             None => break,
                         }
                     };
-                    if !needs_wakeup() {
-                        let mut state = worker_kick
-                            .shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.completed_generation = generation;
-                        state.in_flight_generation = None;
-                        worker_kick.shared.completed.notify_all();
-                        continue;
-                    }
-
 
                     loop {
                         let result = perform_kick();
@@ -1610,301 +1598,6 @@ mod tests {
             64
         );
     }
-    #[cfg(feature = "af-xdp")]
-    #[test]
-    fn tx_kick_worker_skips_prequeued_generation_when_need_wakeup_is_clear() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let kick = TxKickHandle::new();
-        let generation = kick.request().expect("kick should queue");
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let worker_kicks = Arc::clone(&kicks);
-        let observations = Arc::new(AtomicUsize::new(0));
-        let worker_observations = Arc::clone(&observations);
-        let (observed_tx, observed_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            move || {
-                worker_observations.fetch_add(1, Ordering::SeqCst);
-                observed_tx
-                    .send(())
-                    .expect("test should observe the wakeup decision");
-                release_rx
-                    .recv()
-                    .expect("test should release the wakeup decision");
-                false
-            },
-        )
-        .expect("worker should start");
-
-        observed_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("prequeued generation should be observed");
-        assert_eq!(
-            kick.outstanding_generation().unwrap(),
-            Some(generation)
-        );
-        release_tx
-            .send(())
-            .expect("clear wakeup observation should be released");
-        kick.wait(generation)
-            .expect("clear observation should complete the generation");
-
-        assert_eq!(observations.load(Ordering::SeqCst), 1);
-        assert_eq!(kicks.load(Ordering::SeqCst), 0);
-        assert_eq!(kick.outstanding_generation().unwrap(), None);
-        worker.shutdown();
-    }
-
-    #[cfg(feature = "af-xdp")]
-    #[test]
-    fn tx_kick_worker_kicks_once_when_need_wakeup_is_set() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let kick = TxKickHandle::new();
-        let generation = kick.request().expect("kick should queue");
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let worker_kicks = Arc::clone(&kicks);
-        let observations = Arc::new(AtomicUsize::new(0));
-        let worker_observations = Arc::clone(&observations);
-        let (observed_tx, observed_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let (kicked_tx, kicked_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                kicked_tx.send(()).expect("test should observe the kick");
-                Ok(())
-            },
-            move || {
-                worker_observations.fetch_add(1, Ordering::SeqCst);
-                observed_tx
-                    .send(())
-                    .expect("test should observe the wakeup decision");
-                release_rx
-                    .recv()
-                    .expect("test should release the wakeup decision");
-                true
-            },
-        )
-        .expect("worker should start");
-
-        observed_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("set wakeup flag should be observed");
-        assert!(matches!(
-            kicked_rx.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        release_tx
-            .send(())
-            .expect("set wakeup observation should be released");
-        kicked_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("set wakeup observation should perform a kick");
-        kick.wait(generation).expect("kick should complete");
-
-        assert_eq!(observations.load(Ordering::SeqCst), 1);
-        assert_eq!(kicks.load(Ordering::SeqCst), 1);
-        worker.shutdown();
-    }
-
-    #[cfg(feature = "af-xdp")]
-    #[test]
-    fn tx_kick_worker_kicks_when_need_wakeup_is_disabled_and_flag_is_clear() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let kick = TxKickHandle::new();
-        let generation = kick.request().expect("kick should queue");
-        let need_wakeup_enabled = false;
-        let underlying_wakeup = Arc::new(AtomicBool::new(false));
-        let worker_underlying_wakeup = Arc::clone(&underlying_wakeup);
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let worker_kicks = Arc::clone(&kicks);
-        let (observed_tx, observed_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let (kicked_tx, kicked_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                kicked_tx.send(()).expect("test should observe the kick");
-                Ok(())
-            },
-            move || {
-                let observed =
-                    !need_wakeup_enabled || worker_underlying_wakeup.load(Ordering::SeqCst);
-                observed_tx
-                    .send(observed)
-                    .expect("test should observe the disabled-mode decision");
-                release_rx
-                    .recv()
-                    .expect("test should release the disabled-mode decision");
-                observed
-            },
-        )
-        .expect("worker should start");
-
-        assert!(!underlying_wakeup.load(Ordering::SeqCst));
-        assert!(
-            observed_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("disabled NEED_WAKEUP should be observed")
-        );
-        release_tx
-            .send(())
-            .expect("disabled-mode observation should be released");
-        kicked_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("disabled NEED_WAKEUP should still perform a kick");
-        kick.wait(generation).expect("kick should complete");
-
-        assert_eq!(kicks.load(Ordering::SeqCst), 1);
-        worker.shutdown();
-    }
-
-    #[cfg(feature = "af-xdp")]
-    #[test]
-    fn tx_kick_worker_clear_observation_cannot_cover_followup_generation() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let kick = TxKickHandle::new();
-        let first = kick.request().expect("first kick should queue");
-        let need_wakeup = Arc::new(AtomicBool::new(false));
-        let worker_need_wakeup = Arc::clone(&need_wakeup);
-        let observations = Arc::new(AtomicUsize::new(0));
-        let worker_observations = Arc::clone(&observations);
-        let kick_observations = Arc::clone(&observations);
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let worker_kicks = Arc::clone(&kicks);
-        let (observed_tx, observed_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let (kicked_tx, kicked_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                kicked_tx
-                    .send(kick_observations.load(Ordering::SeqCst))
-                    .expect("test should observe the follow-up kick");
-                Ok(())
-            },
-            move || {
-                let observed = worker_need_wakeup.load(Ordering::SeqCst);
-                let call = worker_observations.fetch_add(1, Ordering::SeqCst) + 1;
-                if call == 1 {
-                    observed_tx
-                        .send(())
-                        .expect("test should observe the first clear read");
-                    release_rx
-                        .recv()
-                        .expect("test should release the first clear read");
-                }
-                observed
-            },
-        )
-        .expect("worker should start");
-
-        observed_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("first clear observation should block after reading");
-        need_wakeup.store(true, Ordering::SeqCst);
-        let follow_up = kick
-            .request()
-            .expect("follow-up generation should queue during the clear read");
-        assert!(follow_up > first);
-        release_tx
-            .send(())
-            .expect("first clear observation should be released");
-        assert_eq!(
-            kicked_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("follow-up generation should perform a kick"),
-            2
-        );
-        kick.wait(follow_up)
-            .expect("follow-up kick should complete its generation");
-
-        assert_eq!(observations.load(Ordering::SeqCst), 2);
-        assert_eq!(kicks.load(Ordering::SeqCst), 1);
-        assert_eq!(kick.outstanding_generation().unwrap(), None);
-        worker.shutdown();
-    }
-
-    #[cfg(feature = "af-xdp")]
-    #[test]
-    fn tx_kick_worker_wait_is_released_for_skipped_generation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let kick = TxKickHandle::new();
-        let generation = kick.request().expect("kick should queue");
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let worker_kicks = Arc::clone(&kicks);
-        let (observed_tx, observed_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(
-            kick.clone(),
-            move || {
-                worker_kicks.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            move || {
-                observed_tx
-                    .send(())
-                    .expect("test should observe the clear wakeup read");
-                release_rx
-                    .recv()
-                    .expect("test should release the clear wakeup read");
-                false
-            },
-        )
-        .expect("worker should start");
-
-        observed_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("clear wakeup read should block");
-        let (waiting_tx, waiting_rx) = mpsc::sync_channel(0);
-        let (result_tx, result_rx) = mpsc::sync_channel(0);
-        let waiter = {
-            let kick = kick.clone();
-            thread::spawn(move || {
-                waiting_tx.send(()).expect("test should observe the waiter");
-                let result = kick.wait(generation);
-                result_tx
-                    .send(result)
-                    .expect("test should receive the wait result");
-            })
-        };
-        waiting_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("waiter should start before the skip completes");
-        assert!(matches!(
-            result_rx.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        release_tx
-            .send(())
-            .expect("clear wakeup read should be released");
-        result_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("skipped generation should release its waiter")
-            .expect("skipped generation should complete successfully");
-        waiter.join().expect("waiter should join");
-
-        assert_eq!(kicks.load(Ordering::SeqCst), 0);
-        worker.shutdown();
-    }
 
     #[cfg(feature = "af-xdp")]
     #[test]
@@ -1926,7 +1619,7 @@ mod tests {
                 worker_kicks.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
-            || true,
+            || false,
         )
         .expect("worker should start");
         kick.wait(first).expect("coalesced kick should finish");
@@ -1951,7 +1644,7 @@ mod tests {
                 release_rx.recv().expect("test should release kick");
                 Ok(())
             },
-            || true,
+            || false,
         )
         .expect("worker should start");
         started_rx
@@ -2001,8 +1694,6 @@ mod tests {
         let first = kick.request().expect("first kick should queue");
         let kicks = Arc::new(AtomicUsize::new(0));
         let worker_kicks = Arc::clone(&kicks);
-        let observations = Arc::new(AtomicUsize::new(0));
-        let worker_observations = Arc::clone(&observations);
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
         let mut worker = TxKickWorker::spawn_with_handle(
@@ -2015,7 +1706,7 @@ mod tests {
                 }
                 Ok(())
             },
-            move || worker_observations.fetch_add(1, Ordering::SeqCst) == 0,
+            || false,
         )
         .expect("worker should start");
 
@@ -2031,7 +1722,6 @@ mod tests {
         kick.wait(follow_up)
             .expect("clear NEED_WAKEUP should cover both generations");
         assert_eq!(kicks.load(Ordering::SeqCst), 1);
-        assert_eq!(observations.load(Ordering::SeqCst), 2);
         assert_eq!(kick.outstanding_generation().unwrap(), None);
         worker.shutdown();
     }
@@ -2123,9 +1813,11 @@ mod tests {
                 Ok(())
             },
             move || {
-                let published = observer_published.load(Ordering::Relaxed);
-                observer_decision_seen.store(published, Ordering::Relaxed);
-                published == 1
+                observer_decision_seen.store(
+                    observer_published.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                false
             },
         )
         .expect("worker should start");
@@ -2169,7 +1861,7 @@ mod tests {
             },
             move || {
                 worker_observations.fetch_add(1, Ordering::SeqCst);
-                true
+                false
             },
         )
         .expect("worker should start");
@@ -2227,7 +1919,7 @@ mod tests {
         follow_up_waiter
             .join()
             .expect("follow-up waiter should join");
-        assert_eq!(observations.load(Ordering::SeqCst), 1);
+        assert_eq!(observations.load(Ordering::SeqCst), 0);
         worker.shutdown();
     }
 
