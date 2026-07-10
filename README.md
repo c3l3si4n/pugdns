@@ -146,7 +146,27 @@ Iterative mode trades raw one-hop throughput for independence from public recurs
 
 ## Performance
 
-### Headline 500K result
+pugDNS was benchmarked against industry standards evaluating authoritative DNS targets on a 1 Gbit/s network boundary.
+
+### Throughput at a glance (500K targets)
+
+| Target | Tool | Names/s | Response success | Wall | Peak RSS |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `google.com` | **pugDNS** | **107,040** | **100.0%** | **4.6s** | 140 MiB |
+| | MassDNS | 90,530 | 100.0% | 5.5s | **51 MiB** |
+| | ZDNS | 40,677 | 99.9% | 12.3s | 391 MiB |
+| `microsoft.com` | **pugDNS** | **93,939** | **100.0%** | **5.3s** | 143 MiB |
+| | ZDNS | 40,884 | 99.5% | 12.2s | 383 MiB |
+| | MassDNS | 8,284 | 89.2% | 60.3s | **51 MiB** |
+
+> *pugDNS recorded zero AF_XDP TX drops across all benchmark runs, leading the 500K throughput results while maintaining complete response coverage.*
+
+**Response success** means a terminal `NOERROR` or `NXDOMAIN` from a configured authoritative endpoint, not a discovered subdomain or a guarantee that the AA flag was set.
+
+<details>
+<summary><strong>View detailed 10K / 100K / 500K matrix and methodology</strong></summary>
+
+### Raw 500K result
 
 Direct-to-authoritative-endpoint `A` queries, a configured maximum of three retries after the initial attempt, no active direct-scan client rate limit, CNAME chasing disabled, and native JSONL output:
 
@@ -178,8 +198,7 @@ Each result cell is `wall time · names/s · response success / failed · A/CNAM
 
 pugDNS and ZDNS returned the exact same A/CNAME name set at every target and size. MassDNS produced no extra positives, but timeouts reduced its positive recall on the Microsoft runs. No direct-scan client rate limiter was active; authoritative infrastructure and network paths can still drop or shape traffic.
 
-<details>
-<summary><strong>Benchmark host, controls, authoritative endpoints, and reproduction</strong></summary>
+### Benchmark methodology
 
 ### Host and tool profiles
 
