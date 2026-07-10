@@ -812,12 +812,13 @@ fn record_recursive_success(
     deactivate_completed: bool,
     completed_keys: &mut Vec<EngineQueryKey>,
 ) {
-    let previous_attempt = retry_history.remove(&key);
-    if query.attempts == 0 {
-        debug_assert!(previous_attempt.is_none());
+    let previous_attempt = if query.attempts == 0 {
+        None
     } else {
+        let previous_attempt = retry_history.remove(&key);
         debug_assert!(previous_attempt.is_some());
-    }
+        previous_attempt
+    };
     let resolver_index = recursive_response_resolver_index(
         query,
         previous_attempt.as_ref(),
@@ -4864,7 +4865,23 @@ mod tests {
             Some(0)
         );
 
+        let key = 29;
         let domain = "example.com.".to_owned();
+        let mut terminal_query = recursive_test_query(0, 1);
+        terminal_query.domain = domain.clone();
+        let mut pending =
+            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+        pending.insert(key, terminal_query);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        retry_history.insert(
+            key,
+            PreviousAttempt {
+                server_index: 0,
+                sent_at: Instant::now(),
+            },
+        );
+        let terminal_query = pending.remove(&key).expect("terminal query should exist");
+        retry_history.remove(&key);
         let mut queue = vec![domain.clone()];
         let mut queue_head = 1;
         let mut counters = RunCounters::default();
@@ -4872,7 +4889,9 @@ mod tests {
         counters.failed = 1;
         counters.failed_timeout = 1;
         counters.processed = 1;
-        let mut final_retry_domains = vec![domain.clone()];
+        let mut final_retry_domains = vec![terminal_query.domain];
+        assert!(pending.is_empty());
+        assert!(retry_history.is_empty());
         requeue_recursive_final_retries(
             &mut queue,
             &mut queue_head,
@@ -4888,9 +4907,7 @@ mod tests {
         assert_eq!(counters.failed_timeout, 0);
         assert_eq!(counters.processed, 0);
 
-        let key = 29;
         let query = recursive_test_query(1, 0);
-        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
         resolver_pool.record_sent(query.server_index);
         counters.unique += 1;
         let mut completed_keys = Vec::new();
