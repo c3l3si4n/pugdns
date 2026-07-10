@@ -812,13 +812,12 @@ fn record_recursive_success(
     deactivate_completed: bool,
     completed_keys: &mut Vec<EngineQueryKey>,
 ) {
-    let previous_attempt = if query.attempts == 0 {
-        None
+    let previous_attempt = retry_history.remove(&key);
+    if query.attempts == 0 {
+        debug_assert!(previous_attempt.is_none());
     } else {
-        let previous_attempt = retry_history.remove(&key);
         debug_assert!(previous_attempt.is_some());
-        previous_attempt
-    };
+    }
     let resolver_index = recursive_response_resolver_index(
         query,
         previous_attempt.as_ref(),
