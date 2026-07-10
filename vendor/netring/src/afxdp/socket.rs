@@ -47,19 +47,6 @@ pub(crate) fn set_ring_size(
     raw_setsockopt(fd, ffi::SOL_XDP, opt, &size, option_name)
 }
 
-/// Set the maximum descriptors consumed by one generic/SKB TX kick.
-pub(crate) fn set_max_tx_skb_budget(
-    fd: BorrowedFd<'_>,
-    budget: u32,
-) -> Result<(), Error> {
-    raw_setsockopt(
-        fd,
-        ffi::SOL_XDP,
-        ffi::XDP_MAX_TX_SKB_BUDGET,
-        &budget,
-        "XDP_MAX_TX_SKB_BUDGET",
-    )
-}
 
 // ── mmap offsets ─────────────────────────────────────────────────────────
 
