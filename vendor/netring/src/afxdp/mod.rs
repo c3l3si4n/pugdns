@@ -151,6 +151,7 @@ pub struct XdpSocketBuilder {
     busy_poll_us: Option<u32>,
     prefer_busy_poll: Option<bool>,
     busy_poll_budget: Option<u16>,
+    max_tx_skb_budget: Option<u32>,
     #[cfg(feature = "xdp-loader")]
     attach_default: bool,
     #[cfg(feature = "xdp-loader")]
@@ -176,6 +177,7 @@ impl Default for XdpSocketBuilder {
             busy_poll_us: None,
             prefer_busy_poll: None,
             busy_poll_budget: None,
+            max_tx_skb_budget: None,
             #[cfg(feature = "xdp-loader")]
             attach_default: false,
             #[cfg(feature = "xdp-loader")]
@@ -259,6 +261,15 @@ impl XdpSocketBuilder {
     /// `EPERM`.
     pub fn busy_poll_budget(mut self, budget: u16) -> Self {
         self.busy_poll_budget = Some(budget);
+        self
+    }
+
+    /// Set the maximum descriptors consumed by one generic/SKB AF_XDP TX kick.
+    ///
+    /// Linux accepts values from 32 through the configured TX ring size.
+    /// Unsupported kernels return a named socket-option error during build.
+    pub fn max_tx_skb_budget(mut self, budget: u32) -> Self {
+        self.max_tx_skb_budget = Some(budget);
         self
     }
 
@@ -450,6 +461,9 @@ impl XdpSocketBuilder {
         )?;
         socket::set_ring_size(fd.as_fd(), ffi::XDP_RX_RING, ring_size, "XDP_RX_RING")?;
         socket::set_ring_size(fd.as_fd(), ffi::XDP_TX_RING, ring_size, "XDP_TX_RING")?;
+        if let Some(budget) = self.max_tx_skb_budget {
+            socket::set_max_tx_skb_budget(fd.as_fd(), budget)?;
+        }
 
         // 5. Get mmap offsets from kernel
         let offsets = socket::get_mmap_offsets(fd.as_fd())?;
@@ -1517,6 +1531,15 @@ mod tests {
         assert_eq!(b.busy_poll_us, None);
         assert_eq!(b.prefer_busy_poll, None);
         assert_eq!(b.busy_poll_budget, None);
+    }
+
+    #[test]
+    fn builder_max_tx_skb_budget_is_opt_in() {
+        let default = XdpSocketBuilder::default();
+        assert_eq!(default.max_tx_skb_budget, None);
+
+        let configured = XdpSocketBuilder::default().max_tx_skb_budget(256);
+        assert_eq!(configured.max_tx_skb_budget, Some(256));
     }
 
     #[test]

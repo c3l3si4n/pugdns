@@ -44,6 +44,7 @@ use crate::warm_cache::{
 
 const FRAME_SIZE: usize = 2048;
 const XDP_FRAME_COUNT: usize = 2_048;
+const RECURSIVE_XDP_MAX_TX_SKB_BUDGET: u32 = 256;
 const XDP_FRAME_COUNT_ENV: &str = "PUGDNS_XDP_FRAME_COUNT";
 const RECURSIVE_DEDUPE_ENV: &str = "PUGDNS_RECURSIVE_DEDUPE";
 const RECURSIVE_RD_ENV: &str = "PUGDNS_RECURSIVE_RD";
@@ -1033,12 +1034,18 @@ fn build_xdp_socket(
 ) -> Result<netring::XdpSocket, XdpScanError> {
     let tx_frame_count = xdp_frame_count();
     let rx_prefill = u32::try_from(tx_frame_count).unwrap_or(u32::MAX);
-    XdpSocketBuilder::default()
+    let builder = XdpSocketBuilder::default()
         .interface(&config.nic)
         .queue_id(queue_id)
         .frame_size(FRAME_SIZE)
         .frame_count(tx_frame_count.saturating_mul(2))
-        .mode(XdpMode::Custom { prefill: rx_prefill })
+        .mode(XdpMode::Custom { prefill: rx_prefill });
+    let builder = if config.resolve_mode == "recursive" {
+        builder.max_tx_skb_budget(RECURSIVE_XDP_MAX_TX_SKB_BUDGET)
+    } else {
+        builder
+    };
+    builder
         .build()
         .map_err(|source| XdpScanError::Xdp(source.to_string()))
 }

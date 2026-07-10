@@ -17,6 +17,8 @@ pub use libc::XDP_TX_RING; // 3
 pub use libc::XDP_UMEM_COMPLETION_RING; // 6
 pub use libc::XDP_UMEM_FILL_RING; // 5
 pub use libc::XDP_UMEM_REG; // 4 // 7
+/// Maximum descriptors consumed by one generic/SKB AF_XDP TX kick.
+pub const XDP_MAX_TX_SKB_BUDGET: libc::c_int = 9;
 
 // mmap page offsets
 // NOTE: RX/TX are off_t (i64), FILL/COMPLETION are c_ulonglong (u64)
@@ -61,6 +63,7 @@ mod tests {
         assert_eq!(XDP_UMEM_FILL_RING, 5);
         assert_eq!(XDP_UMEM_COMPLETION_RING, 6);
         assert_eq!(XDP_STATISTICS, 7);
+        assert_eq!(XDP_MAX_TX_SKB_BUDGET, 9);
     }
 
     #[test]
