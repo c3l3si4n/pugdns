@@ -114,7 +114,7 @@ Recursive mode uses a fixed pending-slot structure indexed by DNS ID and combine
 
 ### 5. Parse only what the requested output needs
 
-Full JSON output uses the complete DNS parser and preserves answers, authority records, additionals, RCODEs, and structured records. Names mode validates the wire question and reads the response code without constructing a full DNS message. A dedicated bounded writer thread absorbs serialization and file-I/O jitter while applying backpressure instead of allowing unbounded memory growth.
+Full JSON output uses the complete DNS parser and preserves answers, authority records, additionals, RCODEs, and structured records. Recursive names mode validates the wire question and reads the response code without constructing a full DNS message. A dedicated bounded writer thread absorbs serialization and file-I/O jitter while applying backpressure instead of allowing unbounded memory growth.
 
 ## Resolver engines
 
