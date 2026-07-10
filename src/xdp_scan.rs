@@ -59,10 +59,8 @@ const DNS_QTYPE_A: u16 = 1;
 const RECURSIVE_RESOLVER_SELECTION_POWER: usize = 4;
 const PUGDNS_MIN_DNS_SOURCE_PORT: u16 = 61_000;
 const PUGDNS_MAX_DNS_SOURCE_PORT: u16 = 65_535;
-const PUGDNS_DNS_SOURCE_PORT_COUNT: usize =
-    (PUGDNS_MAX_DNS_SOURCE_PORT - PUGDNS_MIN_DNS_SOURCE_PORT + 1) as usize;
 const MAX_PENDING_DNS_IDS: usize = u16::MAX as usize;
-const MAX_RECURSIVE_PENDING_QUERIES: usize = PUGDNS_DNS_SOURCE_PORT_COUNT * (u16::MAX as usize);
+const RECURSIVE_PENDING_SLOT_COUNT: usize = MAX_PENDING_DNS_IDS + 1;
 const WARM_CACHE_WRITE_INTERVAL_ENV: &str = "PUGDNS_WARM_CACHE_WRITE_INTERVAL_SECS";
 const SELECTIVE_DNS_XDP_OBJECT: &[u8] =
     include_bytes_aligned!(concat!(env!("OUT_DIR"), "/selective_dns_xdp.o"));
@@ -154,8 +152,7 @@ pub fn run_recursive_xdp_scan(
 
     let inflight_limit = recursive_inflight_limit(config, nameservers.len());
     let retry_limit = recursive_retry_limit(config, inflight_limit);
-    let mut pending =
-        RecursivePendingMap::with_capacity_and_hasher(inflight_limit, BuildIdentityHasher);
+    let mut pending = RecursivePendingMap::new();
     let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
     let same_apex_encoder = build_same_apex_encoder(&queue);
     let recursive_rd = recursive_rd_enabled();
@@ -1554,14 +1551,13 @@ fn next_available_recursive_key(
         if *next_dns_id == 0 {
             *next_dns_id = 1;
         }
+        if dns_id == 0 || pending.dns_id_occupied(dns_id) {
+            continue;
+        }
 
         let source_port = *next_source_port;
         *next_source_port = next_dns_source_port(source_port);
-
-        let key = active_query_key(source_port, dns_id);
-        if dns_id != 0 && !pending.contains_key(&key) {
-            return key;
-        }
+        return active_query_key(source_port, dns_id);
     }
 }
 
@@ -1633,7 +1629,96 @@ struct PreviousAttempt {
 
 type RecursiveRetryHistory = HashMap<EngineQueryKey, PreviousAttempt, BuildIdentityHasher>;
 
-type RecursivePendingMap = HashMap<EngineQueryKey, PendingQuery, BuildIdentityHasher>;
+#[derive(Debug)]
+struct RecursivePendingEntry {
+    key: EngineQueryKey,
+    query: PendingQuery,
+}
+
+#[derive(Debug)]
+struct RecursivePendingMap {
+    slots: Box<[Option<RecursivePendingEntry>]>,
+    len: usize,
+}
+
+impl RecursivePendingMap {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(RECURSIVE_PENDING_SLOT_COUNT);
+        slots.resize_with(RECURSIVE_PENDING_SLOT_COUNT, || None);
+        Self {
+            slots: slots.into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn dns_id_occupied(&self, dns_id: u16) -> bool {
+        dns_id != 0 && self.slots[usize::from(dns_id)].is_some()
+    }
+
+    fn insert(&mut self, key: EngineQueryKey, query: PendingQuery) -> Option<PendingQuery> {
+        let dns_id = engine_key_dns_id(key);
+        assert_ne!(dns_id, 0, "recursive pending DNS ID zero is invalid");
+        let slot = &mut self.slots[usize::from(dns_id)];
+        match slot {
+            None => {
+                *slot = Some(RecursivePendingEntry { key, query });
+                self.len += 1;
+                None
+            }
+            Some(entry) if entry.key == key => Some(std::mem::replace(&mut entry.query, query)),
+            Some(entry) => {
+                panic!(
+                    "recursive pending DNS ID collision: existing key {} new key {key}",
+                    entry.key
+                )
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &EngineQueryKey) -> Option<PendingQuery> {
+        let slot = &mut self.slots[usize::from(engine_key_dns_id(*key))];
+        if slot.as_ref().is_none_or(|entry| entry.key != *key) {
+            return None;
+        }
+        self.len -= 1;
+        slot.take().map(|entry| entry.query)
+    }
+
+    fn get_mut(&mut self, key: &EngineQueryKey) -> Option<&mut PendingQuery> {
+        self.slots[usize::from(engine_key_dns_id(*key))]
+            .as_mut()
+            .filter(|entry| entry.key == *key)
+            .map(|entry| &mut entry.query)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&EngineQueryKey, &PendingQuery)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|entry| (&entry.key, &entry.query)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &PendingQuery> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|entry| &entry.query))
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RecursiveResolverState {
@@ -1920,7 +2005,7 @@ fn recursive_resolver_selection_power(config: &Config) -> usize {
 }
 
 fn recursive_inflight_limit(config: &Config, resolver_count: usize) -> usize {
-    let configured = config.inflight_limit.min(MAX_RECURSIVE_PENDING_QUERIES);
+    let configured = config.inflight_limit.min(MAX_PENDING_DNS_IDS);
     if !config.adaptive_traffic || resolver_count == 0 {
         return configured;
     }
@@ -4609,6 +4694,126 @@ mod tests {
     }
 
     #[test]
+    fn recursive_pending_table_validates_full_key_and_balances_length() {
+        let key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, 42);
+        let stale_key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT + 1, 42);
+        let mut pending = RecursivePendingMap::new();
+
+        assert!(pending.insert(key, recursive_test_query(0, 0)).is_none());
+        assert_eq!(pending.len(), 1);
+        pending.get_mut(&key).expect("exact key").attempts = 2;
+        assert!(pending.get_mut(&stale_key).is_none());
+        assert!(pending.remove(&stale_key).is_none());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|(stored_key, query)| (*stored_key, query.attempts))
+                .collect::<Vec<_>>(),
+            vec![(key, 2)]
+        );
+        assert_eq!(pending.values().count(), 1);
+
+        let replaced = pending
+            .insert(key, recursive_test_query(1, 1))
+            .expect("identical full key may replace its query");
+        assert_eq!(replaced.attempts, 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.remove(&key).expect("exact removal").server_index, 1);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "recursive pending DNS ID collision")]
+    fn recursive_pending_table_rejects_same_dns_id_collision() {
+        let mut pending = RecursivePendingMap::new();
+        pending.insert(
+            active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, 7),
+            recursive_test_query(0, 0),
+        );
+        pending.insert(
+            active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT + 1, 7),
+            recursive_test_query(1, 0),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "recursive pending DNS ID zero is invalid")]
+    fn recursive_pending_table_rejects_dns_id_zero() {
+        let mut pending = RecursivePendingMap::new();
+        pending.insert(
+            active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, 0),
+            recursive_test_query(0, 0),
+        );
+    }
+
+    #[test]
+    fn recursive_pending_table_iterates_and_clears_live_queries() {
+        let mut pending = RecursivePendingMap::new();
+        pending.insert(
+            active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, 10),
+            recursive_test_query(0, 0),
+        );
+        pending.insert(
+            active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT + 1, 11),
+            recursive_test_query(1, 0),
+        );
+
+        assert_eq!(pending.iter().count(), 2);
+        assert_eq!(pending.values().count(), 2);
+        pending.clear();
+        assert_eq!(pending.len(), 0);
+        assert!(pending.is_empty());
+        assert_eq!(pending.iter().count(), 0);
+    }
+
+    #[test]
+    fn recursive_key_allocator_wraps_ids_without_advancing_skipped_ports() {
+        let mut pending = RecursivePendingMap::new();
+        let max_key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, u16::MAX);
+        let one_key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT + 1, 1);
+        pending.insert(max_key, recursive_test_query(0, 0));
+        pending.insert(one_key, recursive_test_query(1, 0));
+        let mut next_dns_id = u16::MAX;
+        let mut next_source_port = PUGDNS_MIN_DNS_SOURCE_PORT;
+
+        let allocated =
+            next_available_recursive_key(&pending, &mut next_dns_id, &mut next_source_port);
+        assert_eq!(engine_key_dns_id(allocated), 2);
+        assert_eq!(
+            engine_key_source_port(allocated),
+            PUGDNS_MIN_DNS_SOURCE_PORT
+        );
+        assert_eq!(next_dns_id, 3);
+        assert_eq!(next_source_port, PUGDNS_MIN_DNS_SOURCE_PORT + 1);
+
+        pending.remove(&max_key);
+        next_dns_id = u16::MAX;
+        let reused =
+            next_available_recursive_key(&pending, &mut next_dns_id, &mut next_source_port);
+        assert_eq!(engine_key_dns_id(reused), u16::MAX);
+        assert_eq!(
+            engine_key_source_port(reused),
+            PUGDNS_MIN_DNS_SOURCE_PORT + 1
+        );
+        assert_eq!(next_dns_id, 1);
+        assert_eq!(next_source_port, PUGDNS_MIN_DNS_SOURCE_PORT + 2);
+    }
+
+    #[test]
+    fn recursive_inflight_limit_is_capped_by_dns_id_space() {
+        let config = Config {
+            inflight_limit: usize::MAX,
+            adaptive_traffic: false,
+            ..Config::default()
+        };
+        assert_eq!(
+            recursive_inflight_limit(&config, 1),
+            MAX_PENDING_DNS_IDS
+        );
+    }
+
+    #[test]
     fn recursive_nonadaptive_first_success_balances_inflight_without_rtt_sample() {
         let nameservers = [Ipv4Addr::new(192, 0, 2, 53)];
         let resolver_lookup = HashMap::from([(nameservers[0], 0)]);
@@ -4869,7 +5074,7 @@ mod tests {
         let mut terminal_query = recursive_test_query(0, 1);
         terminal_query.domain = domain.clone();
         let mut pending =
-            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+            RecursivePendingMap::new();
         pending.insert(key, terminal_query);
         let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
         retry_history.insert(
@@ -5089,7 +5294,7 @@ mod tests {
         let earliest = now + Duration::from_millis(10);
         let later = now + Duration::from_millis(20);
         let mut pending =
-            RecursivePendingMap::with_capacity_and_hasher(2, BuildIdentityHasher);
+            RecursivePendingMap::new();
         let mut first = recursive_test_query(0, 0);
         first.due = earliest;
         let mut second = recursive_test_query(0, 0);
@@ -5116,7 +5321,7 @@ mod tests {
         let tx_backpressure_due = now + DEFAULT_DNS_RING_POLL_TIMEOUT;
         let final_round_due = now + Duration::from_millis(400);
         let mut pending =
-            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+            RecursivePendingMap::new();
         let mut query = recursive_test_query(0, 0);
         query.due = normal_retry_due;
         pending.insert(1, query);
@@ -5251,7 +5456,7 @@ mod tests {
         let dns_id = 0x1234;
         let key = active_query_key(source_port, dns_id);
         let mut pending =
-            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+            RecursivePendingMap::new();
         pending.insert(key, recursive_test_query(0, 0));
         let payload = dns_id.to_be_bytes();
         let response = test_dns_xdp_frame(&payload, source_port, &[]);
