@@ -284,6 +284,7 @@ pub fn run_recursive_xdp_scan(
             &resolver_lookup,
             &nameservers,
             &mut resolver_pool,
+            config.adaptive_traffic,
             config.adaptive_ewma_alpha,
             config.output_mode == "names",
             same_apex_encoder.as_ref(),
@@ -678,6 +679,7 @@ fn drain_xdp_responses(
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
     nameservers: &[Ipv4Addr],
     resolver_pool: &mut RecursiveResolverPool,
+    adaptive_traffic: bool,
     ewma_alpha: f64,
     names_output: bool,
     same_apex_encoder: Option<&SameApexQueryEncoder>,
@@ -721,6 +723,7 @@ fn drain_xdp_responses(
                         resolver_lookup,
                         nameservers,
                         resolver_pool,
+                        adaptive_traffic,
                         counters,
                         ewma_alpha,
                         deactivate_completed,
@@ -760,6 +763,7 @@ fn drain_xdp_responses(
                     resolver_lookup,
                     nameservers,
                     resolver_pool,
+                    adaptive_traffic,
                     counters,
                     ewma_alpha,
                     deactivate_completed,
@@ -802,19 +806,18 @@ fn record_recursive_success(
     resolver_lookup: &HashMap<Ipv4Addr, usize>,
     nameservers: &[Ipv4Addr],
     resolver_pool: &mut RecursiveResolverPool,
+    adaptive_traffic: bool,
     counters: &mut RunCounters,
     ewma_alpha: f64,
     deactivate_completed: bool,
     completed_keys: &mut Vec<EngineQueryKey>,
 ) {
-    let previous_attempt = if query.attempts == 0 {
-        debug_assert!(!retry_history.contains_key(&key));
-        None
+    let previous_attempt = retry_history.remove(&key);
+    if query.attempts == 0 {
+        debug_assert!(previous_attempt.is_none());
     } else {
-        let previous_attempt = retry_history.remove(&key);
         debug_assert!(previous_attempt.is_some());
-        previous_attempt
-    };
+    }
     let resolver_index = recursive_response_resolver_index(
         query,
         previous_attempt.as_ref(),
@@ -822,10 +825,14 @@ fn record_recursive_success(
         nameservers,
         resolver_lookup,
     );
-    let sent_at = previous_attempt
-        .filter(|previous| previous.server_index == resolver_index)
-        .map_or(query.sent_at, |previous| previous.sent_at);
-    resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
+    if adaptive_traffic {
+        let sent_at = previous_attempt
+            .filter(|previous| previous.server_index == resolver_index)
+            .map_or(query.sent_at, |previous| previous.sent_at);
+        resolver_pool.record_success(resolver_index, sent_at.elapsed(), ewma_alpha);
+    } else {
+        resolver_pool.record_nonadaptive_success(resolver_index);
+    }
     if resolver_index != query.server_index {
         resolver_pool.record_abandoned(query.server_index);
     }
@@ -1696,6 +1703,16 @@ impl RecursiveResolverPool {
         });
     }
 
+    fn record_nonadaptive_success(&mut self, index: usize) {
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        state.answers = state.answers.saturating_add(1);
+        recursive_record_abandoned(state, &mut self.total_in_flight);
+        state.consecutive_timeouts = 0;
+        state.dead_until = None;
+    }
+
     fn record_timeout(&mut self, index: usize, now: Instant, alpha: f64) {
         let Some(state) = self.states.get_mut(index) else {
             return;
@@ -1723,6 +1740,9 @@ impl RecursiveResolverPool {
     }
 
     fn retry_timeout(&self, config: &Config, index: usize) -> Duration {
+        if !config.adaptive_traffic || !config.adaptive_dynamic_retry {
+            return config.retry_timeout;
+        }
         recursive_retry_timeout(config, self.state(index))
     }
 }
@@ -4589,6 +4609,323 @@ mod tests {
     }
 
     #[test]
+    fn recursive_nonadaptive_first_success_balances_inflight_without_rtt_sample() {
+        let nameservers = [Ipv4Addr::new(192, 0, 2, 53)];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0)]);
+        let key = 13;
+        let mut query = recursive_test_query(0, 0);
+        query.sent_at = Instant::now() - Duration::from_secs(60);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(query.server_index);
+        {
+            let state = &mut resolver_pool.states[0];
+            state.rtt_variance_nanos = 123.0;
+            state.ewma_success = 0.25;
+            state.consecutive_timeouts = 4;
+            state.dead_until = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[0],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            false,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        let state = resolver_pool.state(0).expect("resolver state");
+        assert_eq!(state.sent, 1);
+        assert_eq!(state.answers, 1);
+        assert_eq!(state.in_flight, 0);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        assert_eq!(state.consecutive_timeouts, 0);
+        assert_eq!(state.dead_until, None);
+        assert_eq!(state.srtt, None);
+        assert_eq!(state.rtt_variance_nanos, 123.0);
+        assert_eq!(state.ewma_success, 0.25);
+        assert!(retry_history.is_empty());
+        assert_eq!(counters.successful, 1);
+        assert_eq!(counters.processed, 1);
+        assert!(completed_keys.is_empty());
+    }
+
+    #[test]
+    fn recursive_nonadaptive_retry_success_attributes_current_source() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let key = 17;
+        let query = recursive_test_query(1, 1);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        retry_history.insert(
+            key,
+            PreviousAttempt {
+                server_index: 0,
+                sent_at: Instant::now() - Duration::from_millis(50),
+            },
+        );
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(0);
+        resolver_pool.record_timeout(0, Instant::now(), 0.5);
+        resolver_pool.record_sent(1);
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[1],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            false,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        let previous = resolver_pool.state(0).expect("previous resolver state");
+        let current = resolver_pool.state(1).expect("current resolver state");
+        assert_eq!(previous.sent, 1);
+        assert_eq!(previous.answers, 0);
+        assert_eq!(previous.timeouts, 1);
+        assert_eq!(previous.in_flight, 0);
+        assert_eq!(current.sent, 1);
+        assert_eq!(current.answers, 1);
+        assert_eq!(current.timeouts, 0);
+        assert_eq!(current.in_flight, 0);
+        assert_eq!(current.srtt, None);
+        assert_eq!(current.ewma_success, 0.5);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        assert!(retry_history.is_empty());
+    }
+
+    #[test]
+    fn recursive_nonadaptive_retry_success_attributes_previous_source_and_abandons_current() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let key = 19;
+        let query = recursive_test_query(1, 1);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        retry_history.insert(
+            key,
+            PreviousAttempt {
+                server_index: 0,
+                sent_at: Instant::now() - Duration::from_millis(50),
+            },
+        );
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(0);
+        resolver_pool.record_timeout(0, Instant::now(), 0.5);
+        resolver_pool.record_sent(1);
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[0],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            false,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        let previous = resolver_pool.state(0).expect("previous resolver state");
+        let current = resolver_pool.state(1).expect("current resolver state");
+        assert_eq!(previous.sent, 1);
+        assert_eq!(previous.answers, 1);
+        assert_eq!(previous.timeouts, 1);
+        assert_eq!(previous.in_flight, 0);
+        assert_eq!(previous.srtt, None);
+        assert_eq!(previous.ewma_success, 0.25);
+        assert_eq!(current.sent, 1);
+        assert_eq!(current.answers, 0);
+        assert_eq!(current.in_flight, 0);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        assert!(retry_history.is_empty());
+    }
+
+    #[test]
+    fn recursive_adaptive_success_still_updates_rtt_ewma_and_dynamic_timeout() {
+        let nameservers = [Ipv4Addr::new(192, 0, 2, 53)];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0)]);
+        let key = 23;
+        let mut query = recursive_test_query(0, 0);
+        query.sent_at = Instant::now() - Duration::from_millis(20);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(query.server_index);
+        let config = Config {
+            retry_timeout: Duration::from_millis(300),
+            adaptive_traffic: true,
+            adaptive_dynamic_retry: true,
+            adaptive_retry_variance: false,
+            adaptive_min_retry: Duration::from_millis(1),
+            adaptive_max_retry: Duration::from_millis(100),
+            adaptive_retry_rtt_scale: 2.0,
+            ..Config::default()
+        };
+        assert_eq!(
+            resolver_pool.retry_timeout(&config, query.server_index),
+            config.retry_timeout
+        );
+        let mut counters = RunCounters::default();
+        let mut completed_keys = Vec::new();
+
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[0],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            true,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        let state = resolver_pool.state(0).expect("resolver state");
+        assert!(state.srtt.is_some());
+        assert_eq!(state.ewma_success, 0.75);
+        assert_eq!(state.answers, 1);
+        assert_eq!(state.in_flight, 0);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        let dynamic_timeout = resolver_pool.retry_timeout(&config, query.server_index);
+        assert_ne!(dynamic_timeout, config.retry_timeout);
+        assert!(dynamic_timeout >= config.adaptive_min_retry);
+        assert!(dynamic_timeout <= config.adaptive_max_retry);
+    }
+
+    #[test]
+    fn recursive_nonadaptive_timeout_ignores_seeded_resolver_rtt() {
+        let mut resolver_pool = RecursiveResolverPool::new(1);
+        {
+            let state = &mut resolver_pool.states[0];
+            state.srtt = Some(Duration::from_millis(2));
+            state.rtt_variance_nanos = duration_nanos_f64(Duration::from_millis(50)).powi(2);
+        }
+        let mut config = Config {
+            retry_timeout: Duration::from_millis(300),
+            adaptive_traffic: false,
+            adaptive_dynamic_retry: true,
+            adaptive_retry_variance: true,
+            adaptive_min_retry: Duration::from_millis(1),
+            adaptive_max_retry: Duration::from_millis(100),
+            adaptive_retry_rtt_scale: 2.0,
+            ..Config::default()
+        };
+
+        assert_eq!(resolver_pool.retry_timeout(&config, 0), config.retry_timeout);
+
+        config.adaptive_traffic = true;
+        config.adaptive_dynamic_retry = false;
+        assert_eq!(resolver_pool.retry_timeout(&config, 0), config.retry_timeout);
+    }
+
+    #[test]
+    fn recursive_nonadaptive_final_retry_starts_with_balanced_pool() {
+        let nameservers = [
+            Ipv4Addr::new(192, 0, 2, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        let resolver_lookup = HashMap::from([(nameservers[0], 0), (nameservers[1], 1)]);
+        let mut resolver_pool = RecursiveResolverPool::new(nameservers.len());
+        resolver_pool.record_sent(0);
+        resolver_pool.record_timeout(0, Instant::now(), 0.5);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        assert_eq!(
+            resolver_pool.state(0).map(|state| state.in_flight),
+            Some(0)
+        );
+
+        let domain = "example.com.".to_owned();
+        let mut queue = vec![domain.clone()];
+        let mut queue_head = 1;
+        let mut counters = RunCounters::default();
+        counters.unique = 1;
+        counters.failed = 1;
+        counters.failed_timeout = 1;
+        counters.processed = 1;
+        let mut final_retry_domains = vec![domain.clone()];
+        requeue_recursive_final_retries(
+            &mut queue,
+            &mut queue_head,
+            &mut None,
+            &mut counters,
+            &mut final_retry_domains,
+            Duration::ZERO,
+        );
+        assert_eq!(queue, [domain]);
+        assert_eq!(queue_head, 0);
+        assert_eq!(counters.unique, 0);
+        assert_eq!(counters.failed, 0);
+        assert_eq!(counters.failed_timeout, 0);
+        assert_eq!(counters.processed, 0);
+
+        let key = 29;
+        let query = recursive_test_query(1, 0);
+        let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
+        resolver_pool.record_sent(query.server_index);
+        counters.unique += 1;
+        let mut completed_keys = Vec::new();
+        record_recursive_success(
+            &query,
+            key,
+            &mut retry_history,
+            nameservers[1],
+            &resolver_lookup,
+            &nameservers,
+            &mut resolver_pool,
+            false,
+            &mut counters,
+            0.5,
+            false,
+            &mut completed_keys,
+        );
+
+        let terminal = resolver_pool.state(0).expect("terminal resolver state");
+        let final_round = resolver_pool.state(1).expect("final resolver state");
+        assert_eq!(terminal.sent, 1);
+        assert_eq!(terminal.timeouts, 1);
+        assert_eq!(terminal.in_flight, 0);
+        assert_eq!(final_round.sent, 1);
+        assert_eq!(final_round.answers, 1);
+        assert_eq!(final_round.in_flight, 0);
+        assert_eq!(resolver_pool.total_in_flight, 0);
+        assert_eq!(resolver_pool.total_selections, 2);
+        assert_eq!(counters.unique, 1);
+        assert_eq!(counters.successful, 1);
+        assert_eq!(counters.failed, 0);
+        assert_eq!(counters.processed, 1);
+    }
+
+    #[test]
     fn recursive_retry_history_prefers_current_attempt_source() {
         let shared_source = Ipv4Addr::new(192, 0, 2, 53);
         let nameservers = [shared_source, shared_source];
@@ -4640,6 +4977,7 @@ mod tests {
             &resolver_lookup,
             &nameservers,
             &mut resolver_pool,
+            true,
             &mut counters,
             0.5,
             false,
@@ -4699,6 +5037,7 @@ mod tests {
             &resolver_lookup,
             &nameservers,
             &mut resolver_pool,
+            true,
             &mut counters,
             0.5,
             false,
