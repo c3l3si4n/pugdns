@@ -194,6 +194,7 @@ pub fn run_recursive_xdp_scan(
     let mut final_retry_rounds = recursive_final_retry_rounds();
     let final_retry_cooldown = recursive_final_retry_cooldown();
     let mut final_retry_domains = Vec::<String>::new();
+    let mut next_retry_due = None;
 
     while queue_head < queue.len() || !pending.is_empty() {
         while pending.len() < inflight_limit && queue_head < queue.len() {
@@ -245,13 +246,15 @@ pub fn run_recursive_xdp_scan(
                 resolver_pool.record_sent(selected_resolver);
                 network.tx_packets += 1;
                 network.tx_bytes += frame_len as u64;
+                let due = sent_at + resolver_pool.retry_timeout(config, selected_resolver);
+                include_recursive_retry_due(&mut next_retry_due, due);
                 pending.insert(
                     key,
                     PendingQuery {
                         domain,
                         server_index: selected_resolver,
                         attempts: 0,
-                        due: sent_at + resolver_pool.retry_timeout(config, selected_resolver),
+                        due,
                         sent_at,
                         timeout_recorded: false,
                     },
@@ -297,6 +300,7 @@ pub fn run_recursive_xdp_scan(
             &mut payload,
             &mut frame,
             &mut pending,
+            &mut next_retry_due,
             &mut retry_history,
             &mut network,
             &mut counters,
@@ -876,6 +880,21 @@ fn recursive_response_resolver_index(
         .unwrap_or(query.server_index)
 }
 
+fn include_recursive_retry_due(next_retry_due: &mut Option<Instant>, due: Instant) {
+    *next_retry_due = Some(next_retry_due.map_or(due, |current| current.min(due)));
+}
+
+fn recursive_retry_scan_due(next_retry_due: Option<Instant>, now: Instant) -> bool {
+    next_retry_due.is_none_or(|due| due <= now)
+}
+
+fn refresh_recursive_retry_due(
+    next_retry_due: &mut Option<Instant>,
+    pending: &RecursivePendingMap,
+) {
+    *next_retry_due = pending.values().map(|query| query.due).min();
+}
+
 #[expect(clippy::too_many_arguments)]
 fn retry_due_queries(
     config: &Config,
@@ -886,6 +905,7 @@ fn retry_due_queries(
     payload: &mut [u8],
     frame: &mut [u8],
     pending: &mut RecursivePendingMap,
+    next_retry_due: &mut Option<Instant>,
     retry_history: &mut RecursiveRetryHistory,
     network: &mut NetworkCounters,
     counters: &mut RunCounters,
@@ -898,7 +918,14 @@ fn retry_due_queries(
     edns_enabled: bool,
     final_retry_domains: &mut Vec<String>,
 ) -> Result<(), XdpScanError> {
+    if pending.is_empty() {
+        *next_retry_due = None;
+        return Ok(());
+    }
     let now = Instant::now();
+    if !recursive_retry_scan_due(*next_retry_due, now) {
+        return Ok(());
+    }
     let defer_due = now + Duration::from_millis(25);
     let mut retries_sent = 0usize;
     let due_keys = pending
@@ -980,6 +1007,7 @@ fn retry_due_queries(
             query.due = Instant::now() + DEFAULT_DNS_RING_POLL_TIMEOUT;
         }
     }
+    refresh_recursive_retry_due(next_retry_due, pending);
     Ok(())
 }
 
@@ -4607,6 +4635,85 @@ mod tests {
         assert_eq!(resolver_pool.state(0).map(|state| state.answers), Some(0));
         assert_eq!(resolver_pool.state(1).map(|state| state.answers), Some(1));
         assert_eq!(resolver_pool.state(1).map(|state| state.in_flight), Some(0));
+    }
+
+    #[test]
+    fn recursive_retry_deadline_gate_waits_for_earliest_due() {
+        let now = Instant::now();
+        let earlier = now + Duration::from_millis(10);
+        let earliest = now + Duration::from_millis(20);
+        let later = now + Duration::from_millis(30);
+        let mut next_retry_due = None;
+
+        assert!(recursive_retry_scan_due(next_retry_due, now));
+        include_recursive_retry_due(&mut next_retry_due, earliest);
+        assert!(!recursive_retry_scan_due(next_retry_due, now));
+        assert!(recursive_retry_scan_due(next_retry_due, earliest));
+        include_recursive_retry_due(&mut next_retry_due, later);
+        assert_eq!(next_retry_due, Some(earliest));
+        include_recursive_retry_due(&mut next_retry_due, earlier);
+        assert_eq!(next_retry_due, Some(earlier));
+    }
+
+    #[test]
+    fn recursive_retry_deadline_refresh_repairs_removed_earliest() {
+        let now = Instant::now();
+        let earliest = now + Duration::from_millis(10);
+        let later = now + Duration::from_millis(20);
+        let mut pending =
+            RecursivePendingMap::with_capacity_and_hasher(2, BuildIdentityHasher);
+        let mut first = recursive_test_query(0, 0);
+        first.due = earliest;
+        let mut second = recursive_test_query(0, 0);
+        second.due = later;
+        pending.insert(1, first);
+        pending.insert(2, second);
+        let mut next_retry_due = None;
+        include_recursive_retry_due(&mut next_retry_due, earliest);
+        include_recursive_retry_due(&mut next_retry_due, later);
+
+        pending.remove(&1);
+        assert!(recursive_retry_scan_due(next_retry_due, earliest));
+        refresh_recursive_retry_due(&mut next_retry_due, &pending);
+
+        assert_eq!(next_retry_due, Some(later));
+        assert!(!recursive_retry_scan_due(next_retry_due, earliest));
+    }
+
+    #[test]
+    fn recursive_retry_deadline_refresh_tracks_reschedules_and_final_rounds() {
+        let now = Instant::now();
+        let normal_retry_due = now + Duration::from_millis(300);
+        let retry_limit_due = now + Duration::from_millis(25);
+        let tx_backpressure_due = now + DEFAULT_DNS_RING_POLL_TIMEOUT;
+        let final_round_due = now + Duration::from_millis(400);
+        let mut pending =
+            RecursivePendingMap::with_capacity_and_hasher(1, BuildIdentityHasher);
+        let mut query = recursive_test_query(0, 0);
+        query.due = normal_retry_due;
+        pending.insert(1, query);
+        let mut next_retry_due = None;
+
+        refresh_recursive_retry_due(&mut next_retry_due, &pending);
+        assert_eq!(next_retry_due, Some(normal_retry_due));
+
+        pending.get_mut(&1).expect("pending query").due = retry_limit_due;
+        refresh_recursive_retry_due(&mut next_retry_due, &pending);
+        assert_eq!(next_retry_due, Some(retry_limit_due));
+
+        pending.get_mut(&1).expect("pending query").due = tx_backpressure_due;
+        refresh_recursive_retry_due(&mut next_retry_due, &pending);
+        assert_eq!(next_retry_due, Some(tx_backpressure_due));
+
+        pending.clear();
+        refresh_recursive_retry_due(&mut next_retry_due, &pending);
+        assert_eq!(next_retry_due, None);
+
+        let mut final_round_query = recursive_test_query(0, 0);
+        final_round_query.due = final_round_due;
+        include_recursive_retry_due(&mut next_retry_due, final_round_due);
+        pending.insert(2, final_round_query);
+        assert_eq!(next_retry_due, Some(final_round_due));
     }
 
 }
