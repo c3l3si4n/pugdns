@@ -48,6 +48,27 @@ pub(crate) struct ReserveToken {
     pub(crate) n: u32,
 }
 
+/// Read-only handle to the TX ring's kernel-owned wakeup flag.
+///
+/// The handle does not own the ring mapping. Its creator must keep that
+/// mapping alive until every observation has finished.
+pub(crate) struct TxWakeupObserver {
+    flags: *const u32,
+}
+
+impl TxWakeupObserver {
+    #[inline]
+    pub(crate) fn needs_wakeup(&self) -> bool {
+        // SAFETY: Construction requires `flags` to remain mapped for every
+        // call. Volatile access prevents caching kernel writes.
+        (unsafe { self.flags.read_volatile() }) & ffi::XDP_RING_NEED_WAKEUP != 0
+    }
+}
+
+// SAFETY: The observer performs only volatile reads of the kernel-owned flags
+// word. Construction requires the ring mapping to outlive the observer.
+unsafe impl Send for TxWakeupObserver {}
+
 /// Generic XDP ring buffer over descriptor type `T`.
 pub(crate) struct XdpRing<T: Copy> {
     base: NonNull<u8>,
@@ -250,9 +271,17 @@ impl<T: Copy> XdpRing<T> {
     /// is actively polling the TX ring.
     #[inline]
     pub(crate) fn needs_wakeup(&self) -> bool {
-        // SAFETY: `self.flags` is a u32 in the mmap'd ring shared with the kernel.
-        // Volatile read prevents the compiler from caching kernel writes.
-        (unsafe { self.flags.read_volatile() }) & ffi::XDP_RING_NEED_WAKEUP != 0
+        TxWakeupObserver { flags: self.flags }.needs_wakeup()
+    }
+
+    /// Create a read-only wakeup observer that may be moved to another thread.
+    ///
+    /// # Safety
+    ///
+    /// The ring mapping must remain alive until the observer is dropped and
+    /// every call to [`TxWakeupObserver::needs_wakeup`] has returned.
+    pub(crate) unsafe fn wakeup_observer(&self) -> TxWakeupObserver {
+        TxWakeupObserver { flags: self.flags }
     }
     /// Construct a heap-backed ring for unit tests that exercise socket-level
     /// producer/consumer accounting without requiring an AF_XDP socket.

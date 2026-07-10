@@ -63,7 +63,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 #[cfg(feature = "af-xdp")]
-use ring::{CompletionRing, FillRing, RxRing, TxRing};
+use ring::{CompletionRing, FillRing, RxRing, TxRing, TxWakeupObserver};
 #[cfg(feature = "af-xdp")]
 use umem::Umem;
 
@@ -548,7 +548,14 @@ impl XdpSocketBuilder {
             self.shared_umem_fd,
         )?;
 
-        let tx_kick = TxKickWorker::spawn(fd.try_clone().map_err(Error::Io)?)?;
+        // SAFETY: `XdpSocket::drop` stops and joins the kick worker before its
+        // TX ring is dropped, including every builder error after construction.
+        let tx_wakeup = unsafe { tx.wakeup_observer() };
+        let tx_kick = TxKickWorker::spawn(
+            fd.try_clone().map_err(Error::Io)?,
+            tx_wakeup,
+            self.need_wakeup,
+        )?;
 
         #[cfg_attr(not(feature = "xdp-loader"), allow(unused_mut))]
         let mut socket = XdpSocket {
@@ -633,6 +640,7 @@ impl TxKickFailure {
 struct TxKickState {
     next_generation: u64,
     pending_generation: Option<u64>,
+    in_flight_generation: Option<u64>,
     completed_generation: u64,
     stopping: bool,
     failure: Option<TxKickFailure>,
@@ -678,8 +686,12 @@ impl TxKickHandle {
         if let Some(generation) = state.pending_generation {
             return Ok(generation);
         }
-        state.next_generation = state.next_generation.wrapping_add(1);
-        let generation = state.next_generation;
+        let generation = state.next_generation.checked_add(1).ok_or_else(|| {
+            Error::Io(std::io::Error::other(
+                "AF_XDP TX kick generation exhausted",
+            ))
+        })?;
+        state.next_generation = generation;
         state.pending_generation = Some(generation);
         self.shared.requested.notify_one();
         Ok(generation)
@@ -691,17 +703,19 @@ impl TxKickHandle {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.completed_generation < generation && state.failure.is_none() {
+        loop {
+            if let Some(failure) = state.failure {
+                return Err(Error::Io(failure.to_io()));
+            }
+            if state.completed_generation >= generation {
+                return Ok(());
+            }
             state = self
                 .shared
                 .completed
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        if let Some(failure) = state.failure {
-            return Err(Error::Io(failure.to_io()));
-        }
-        Ok(())
     }
     fn outstanding_generation(&self) -> Result<Option<u64>, Error> {
         let state = self
@@ -712,8 +726,9 @@ impl TxKickHandle {
         if let Some(failure) = state.failure {
             return Err(Error::Io(failure.to_io()));
         }
-        Ok((state.completed_generation < state.next_generation)
-            .then_some(state.next_generation))
+        Ok(state
+            .pending_generation
+            .or(state.in_flight_generation))
     }
 
 
@@ -736,24 +751,40 @@ struct TxKickWorker {
 
 #[cfg(feature = "af-xdp")]
 impl TxKickWorker {
-    fn spawn(fd: OwnedFd) -> Result<Self, Error> {
+    fn spawn(
+        fd: OwnedFd,
+        wakeup: TxWakeupObserver,
+        need_wakeup_enabled: bool,
+    ) -> Result<Self, Error> {
         let kick = TxKickHandle::new();
-        Self::spawn_with_handle(kick, move || {
-            crate::syscall::sendto_kick_eintr_safe(fd.as_raw_fd(), libc::MSG_DONTWAIT)
-        })
+        Self::spawn_with_handle(
+            kick,
+            move || {
+                crate::syscall::sendto_kick_eintr_safe(
+                    fd.as_raw_fd(),
+                    libc::MSG_DONTWAIT,
+                )
+            },
+            move || !need_wakeup_enabled || wakeup.needs_wakeup(),
+        )
         .map_err(Error::Io)
     }
 
-    fn spawn_with_handle<F>(kick: TxKickHandle, mut perform_kick: F) -> std::io::Result<Self>
+    fn spawn_with_handle<F, W>(
+        kick: TxKickHandle,
+        mut perform_kick: F,
+        mut needs_wakeup: W,
+    ) -> std::io::Result<Self>
     where
         F: FnMut() -> Result<(), std::io::Error> + Send + 'static,
+        W: FnMut() -> bool + Send + 'static,
     {
         let worker_kick = kick.clone();
         let thread = thread::Builder::new()
             .name("netring-xdp-tx-kick".to_owned())
             .spawn(move || {
-                loop {
-                    let generation = {
+                'worker: loop {
+                    let mut generation = {
                         let mut state = worker_kick
                             .shared
                             .state
@@ -767,22 +798,58 @@ impl TxKickWorker {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                         }
                         match state.pending_generation.take() {
-                            Some(generation) => generation,
+                            Some(generation) => {
+                                state.in_flight_generation = Some(generation);
+                                generation
+                            }
                             None => break,
                         }
                     };
 
-                    let result = perform_kick();
-                    let mut state = worker_kick
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.completed_generation = generation;
-                    if let Err(error) = result {
-                        state.failure.get_or_insert_with(|| TxKickFailure::from_io(&error));
+                    loop {
+                        let result = perform_kick();
+                        let mut state = worker_kick
+                            .shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                        if let Err(error) = result {
+                            let covered_generation =
+                                state.pending_generation.take().unwrap_or(generation);
+                            state.completed_generation = covered_generation;
+                            state.in_flight_generation = None;
+                            state
+                                .failure
+                                .get_or_insert_with(|| TxKickFailure::from_io(&error));
+                            worker_kick.shared.completed.notify_all();
+                            break 'worker;
+                        }
+
+                        let Some(follow_up_generation) = state.pending_generation else {
+                            state.completed_generation = generation;
+                            state.in_flight_generation = None;
+                            worker_kick.shared.completed.notify_all();
+                            break;
+                        };
+
+                        // Reacquiring this mutex observes descriptor publication
+                        // sequenced before the follow-up request. Only a fresh
+                        // kernel flag read may cover that later generation.
+                        if !needs_wakeup() {
+                            state.pending_generation = None;
+                            state.completed_generation = follow_up_generation;
+                            state.in_flight_generation = None;
+                            worker_kick.shared.completed.notify_all();
+                            break;
+                        }
+
+                        state.pending_generation = None;
+                        state.completed_generation = generation;
+                        state.in_flight_generation = Some(follow_up_generation);
+                        worker_kick.shared.completed.notify_all();
+                        generation = follow_up_generation;
                     }
-                    worker_kick.shared.completed.notify_all();
                 }
             })?;
         Ok(Self {
@@ -798,10 +865,10 @@ impl TxKickWorker {
     fn wait(&self, generation: u64) -> Result<(), Error> {
         self.kick.wait(generation)
     }
+
     fn outstanding_generation(&self) -> Result<Option<u64>, Error> {
         self.kick.outstanding_generation()
     }
-
 
     fn shutdown(&mut self) {
         self.kick.stop();
@@ -1247,11 +1314,15 @@ mod tests {
             let (fd, peer) = UnixStream::pair().unwrap();
             drop(peer);
             let fd: OwnedFd = fd.into();
-            let tx_kick = TxKickWorker::spawn(fd.try_clone().unwrap()).unwrap();
             let (fill, fill_memory) = FillRing::mock(fill_size);
             let (rx, rx_memory) = RxRing::mock(rx_size);
             let (tx, tx_memory) = TxRing::mock(16);
             let (comp, comp_memory) = CompletionRing::mock(8);
+            // SAFETY: `MockXdpSocket::drop` destroys the socket and joins its
+            // worker before releasing the mock ring backing allocations.
+            let tx_wakeup = unsafe { tx.wakeup_observer() };
+            let tx_kick =
+                TxKickWorker::spawn(fd.try_clone().unwrap(), tx_wakeup, false).unwrap();
             let socket = XdpSocket {
                 tx_kick: Some(tx_kick),
                 fd,
@@ -1541,10 +1612,14 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
 
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            worker_kicks.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                worker_kicks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || false,
+        )
         .expect("worker should start");
         kick.wait(first).expect("coalesced kick should finish");
 
@@ -1561,11 +1636,15 @@ mod tests {
         let generation = kick.request().expect("kick should queue");
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            started_tx.send(()).expect("test should observe kick start");
-            release_rx.recv().expect("test should release kick");
-            Ok(())
-        })
+        let worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                started_tx.send(()).expect("test should observe kick start");
+                release_rx.recv().expect("test should release kick");
+                Ok(())
+            },
+            || false,
+        )
         .expect("worker should start");
         started_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1577,9 +1656,22 @@ mod tests {
             worker.shutdown();
             shutdown_tx.send(()).expect("test should observe shutdown");
         });
+        let mut state = kick
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.stopping {
+            state = kick
+                .shared
+                .requested
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(state);
         assert!(matches!(
-            shutdown_rx.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
+            shutdown_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
         ));
 
         release_tx.send(()).expect("kick should be released");
@@ -1589,6 +1681,332 @@ mod tests {
         shutdown_thread.join().expect("shutdown thread should join");
         kick.wait(generation)
             .expect("queued kick should complete before shutdown");
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_covers_inflight_request_when_need_wakeup_clears() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let worker_kicks = Arc::clone(&kicks);
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    started_tx.send(()).expect("test should observe first kick");
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            || false,
+        )
+        .expect("worker should start");
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first kick should start");
+        let follow_up = kick
+            .request()
+            .expect("in-flight request should get a later generation");
+        assert!(follow_up > first);
+        release_tx.send(()).expect("first kick should be released");
+
+        kick.wait(follow_up)
+            .expect("clear NEED_WAKEUP should cover both generations");
+        assert_eq!(kicks.load(Ordering::SeqCst), 1);
+        assert_eq!(kick.outstanding_generation().unwrap(), None);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_rekicks_inflight_request_when_need_wakeup_remains_set() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let worker_kicks = Arc::clone(&kicks);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                started_tx
+                    .send(call)
+                    .expect("test should observe every kick");
+                if call == 1 {
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            || true,
+        )
+        .expect("worker should start");
+
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first kick should start"),
+            1
+        );
+        let follow_up = kick
+            .request()
+            .expect("in-flight request should get a later generation");
+        assert!(follow_up > first);
+        release_tx.send(()).expect("first kick should be released");
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("set NEED_WAKEUP should start a second kick"),
+            2
+        );
+
+        kick.wait(follow_up)
+            .expect("second kick should complete the later generation");
+        assert_eq!(kicks.load(Ordering::SeqCst), 2);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_observes_publication_before_kick_and_wakeup_decision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let published = Arc::new(AtomicUsize::new(1));
+        let syscall_seen = Arc::new(AtomicUsize::new(0));
+        let decision_seen = Arc::new(AtomicUsize::new(0));
+        let syscalls = Arc::new(AtomicUsize::new(0));
+        let worker_published = Arc::clone(&published);
+        let worker_syscall_seen = Arc::clone(&syscall_seen);
+        let observer_published = Arc::clone(&published);
+        let observer_decision_seen = Arc::clone(&decision_seen);
+        let worker_syscalls = Arc::clone(&syscalls);
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+
+        let first = kick.request().expect("published descriptor should queue");
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_syscalls.fetch_add(1, Ordering::Relaxed) + 1;
+                if call == 1 {
+                    worker_syscall_seen.store(
+                        worker_published.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    started_tx.send(()).expect("test should observe first kick");
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            move || {
+                observer_decision_seen.store(
+                    observer_published.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                false
+            },
+        )
+        .expect("worker should start");
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first kick should start");
+        published.store(2, Ordering::Relaxed);
+        let follow_up = kick
+            .request()
+            .expect("second published descriptor should queue");
+        assert!(follow_up > first);
+        release_tx.send(()).expect("first kick should be released");
+
+        kick.wait(follow_up)
+            .expect("post-kick observation should cover the follow-up");
+        assert_eq!(syscalls.load(Ordering::Relaxed), 1);
+        assert_eq!(syscall_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(decision_seen.load(Ordering::Relaxed), 2);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_propagates_error_to_all_covered_generations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        let observations = Arc::new(AtomicUsize::new(0));
+        let worker_observations = Arc::clone(&observations);
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                started_tx.send(()).expect("test should observe failed kick");
+                release_rx.recv().expect("test should release failed kick");
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            },
+            move || {
+                worker_observations.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+        )
+        .expect("worker should start");
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("failed kick should start");
+        let follow_up = kick
+            .request()
+            .expect("in-flight request should get a later generation");
+        assert!(follow_up > first);
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let first_waiter = {
+            let waiter = kick.clone();
+            let result_tx = result_tx.clone();
+            thread::spawn(move || {
+                let raw_error = match waiter.wait(first) {
+                    Err(Error::Io(error)) => error.raw_os_error(),
+                    other => panic!("first generation should fail, got {other:?}"),
+                };
+                result_tx
+                    .send((first, raw_error))
+                    .expect("test should receive first result");
+            })
+        };
+        let follow_up_waiter = {
+            let waiter = kick.clone();
+            thread::spawn(move || {
+                let raw_error = match waiter.wait(follow_up) {
+                    Err(Error::Io(error)) => error.raw_os_error(),
+                    other => panic!("follow-up generation should fail, got {other:?}"),
+                };
+                result_tx
+                    .send((follow_up, raw_error))
+                    .expect("test should receive follow-up result");
+            })
+        };
+
+        release_tx.send(()).expect("failed kick should be released");
+        let mut results = [
+            result_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first covered waiter should be released"),
+            result_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("second covered waiter should be released"),
+        ];
+        results.sort_unstable_by_key(|result| result.0);
+        assert_eq!(
+            results,
+            [(first, Some(libc::EIO)), (follow_up, Some(libc::EIO))]
+        );
+        first_waiter.join().expect("first waiter should join");
+        follow_up_waiter
+            .join()
+            .expect("follow-up waiter should join");
+        assert_eq!(observations.load(Ordering::SeqCst), 0);
+        worker.shutdown();
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_kick_worker_drains_inflight_followup_before_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let worker_kicks = Arc::clone(&kicks);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                started_tx
+                    .send(call)
+                    .expect("test should observe every kick");
+                release_rx.recv().expect("test should release every kick");
+                Ok(())
+            },
+            || true,
+        )
+        .expect("worker should start");
+
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first kick should start"),
+            1
+        );
+        let follow_up = kick
+            .request()
+            .expect("in-flight request should get a later generation");
+        assert!(follow_up > first);
+
+        let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(0);
+        let shutdown_thread = thread::spawn(move || {
+            let mut worker = worker;
+            worker.shutdown();
+            shutdown_tx.send(()).expect("test should observe shutdown");
+        });
+        let mut state = kick
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.stopping {
+            state = kick
+                .shared
+                .requested
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(state);
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        release_tx
+            .send(())
+            .expect("shutdown should allow the first kick to finish");
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("shutdown should drain the follow-up kick"),
+            2
+        );
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release_tx
+            .send(())
+            .expect("shutdown should allow the follow-up kick to finish");
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown should join only after the follow-up");
+        shutdown_thread.join().expect("shutdown thread should join");
+
+        kick.wait(follow_up)
+            .expect("follow-up should complete before shutdown");
+        assert_eq!(kicks.load(Ordering::SeqCst), 2);
     }
 
 }
