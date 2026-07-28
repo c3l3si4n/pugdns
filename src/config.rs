@@ -159,6 +159,9 @@ pub struct Config {
     pub max_batch_size: usize,
     /// Maximum unresolved domains in flight.
     pub inflight_limit: usize,
+    /// Whether `inflight_limit` was present in the loaded configuration file.
+    #[serde(skip)]
+    pub(crate) inflight_limit_is_explicit: bool,
     /// XDP poll timeout in milliseconds.
     pub poll_timeout_ms: u64,
     /// Enable adaptive AF_XDP TX descriptor batching.
@@ -245,6 +248,10 @@ pub struct Config {
     pub dry_run: bool,
 }
 
+fn default_inflight_limit() -> usize {
+    16_384
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -302,7 +309,8 @@ impl Default for Config {
             authority_deny_ips: Vec::new(),
             authority_deny_zones: Vec::new(),
             max_batch_size: 524_288,
-            inflight_limit: 4096,
+            inflight_limit: default_inflight_limit(),
+            inflight_limit_is_explicit: false,
             poll_timeout_ms: 0,
             tx_batch_adaptive: true,
             tx_batch_min: 16,
@@ -408,26 +416,40 @@ impl Config {
             path: path_text.clone(),
             source,
         })?;
-        match lower_extension(path).as_deref() {
-            Some("json") => {
-                serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
-                    path: path_text,
-                    message: source.to_string(),
-                })
-            }
-            Some("yaml" | "yml") => {
-                serde_yaml::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
-                    path: path_text,
-                    message: source.to_string(),
-                })
-            }
-            _ => serde_yaml::from_slice(&bytes)
-                .or_else(|_| serde_json::from_slice(&bytes))
-                .map_err(|source| ConfigError::ParseFile {
-                    path: path_text,
-                    message: source.to_string(),
-                }),
-        }
+
+        let (mut config, inflight_limit_is_explicit): (Self, bool) =
+            match lower_extension(path).as_deref() {
+                Some("json") => {
+                    let config =
+                        serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+                            path: path_text,
+                            message: source.to_string(),
+                        })?;
+                    (config, json_has_inflight_limit(&bytes))
+                }
+                Some("yaml" | "yml") => {
+                    let config =
+                        serde_yaml::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+                            path: path_text,
+                            message: source.to_string(),
+                        })?;
+                    (config, yaml_has_inflight_limit(&bytes))
+                }
+                _ => match serde_yaml::from_slice(&bytes) {
+                    Ok(config) => (config, yaml_has_inflight_limit(&bytes)),
+                    Err(_) => {
+                        let config = serde_json::from_slice(&bytes).map_err(|source| {
+                            ConfigError::ParseFile {
+                                path: path_text,
+                                message: source.to_string(),
+                            }
+                        })?;
+                        (config, json_has_inflight_limit(&bytes))
+                    }
+                },
+            };
+        config.inflight_limit_is_explicit = inflight_limit_is_explicit;
+        Ok(config)
     }
 
     /// Save the configuration as YAML or JSON.
@@ -787,6 +809,28 @@ fn parse_ipv4_nameserver(value: &str) -> Result<Ipv4Addr, ConfigError> {
     }
 }
 
+fn yaml_has_inflight_limit(bytes: &[u8]) -> bool {
+    serde_yaml::from_slice::<serde_yaml::Value>(bytes)
+        .ok()
+        .is_some_and(|value| {
+            value.as_mapping().is_some_and(|mapping| {
+                mapping
+                    .keys()
+                    .any(|key| key.as_str() == Some("inflight_limit"))
+            })
+        })
+}
+
+fn json_has_inflight_limit(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|value| {
+            value
+                .as_object()
+                .is_some_and(|object| object.contains_key("inflight_limit"))
+        })
+}
+
 fn lower_extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -806,6 +850,81 @@ fn fill_zero(target: &mut u32, fallback: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn load_config(contents: &str, extension: &str) -> Config {
+        static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pugdns-config-test-{}-{file_id}.{extension}",
+            std::process::id()
+        ));
+        fs::write(&path, contents).expect("temporary config should be writable");
+        let loaded = Config::load_file(&path);
+        let _ = fs::remove_file(path);
+        loaded.expect("temporary config should load")
+    }
+
+    fn load_config_formats(contents: &str) -> [Config; 2] {
+        [
+            load_config(contents, "yaml"),
+            load_config(contents, "json"),
+        ]
+    }
+
+    #[test]
+    fn load_file_marks_omitted_inflight_limit_as_implicit() {
+        for config in load_config_formats("{}") {
+            assert_eq!(config.inflight_limit, 16_384);
+            assert!(!config.inflight_limit_is_explicit);
+        }
+    }
+
+    #[test]
+    fn load_file_marks_explicit_4096_inflight_limit() {
+        for config in load_config_formats(r#"{"inflight_limit":4096}"#) {
+            assert_eq!(config.inflight_limit, 4096);
+            assert!(config.inflight_limit_is_explicit);
+        }
+    }
+
+    #[test]
+    fn load_file_marks_explicit_default_inflight_limit() {
+        let contents = r#"{"inflight_limit":16384}"#;
+
+        for config in load_config_formats(contents) {
+            assert_eq!(config.inflight_limit, 16_384);
+            assert!(config.inflight_limit_is_explicit);
+        }
+    }
+
+    #[test]
+    fn load_file_preserves_explicit_zero_provenance_during_normalization() {
+        for mut config in load_config_formats(r#"{"inflight_limit":0}"#) {
+            assert_eq!(config.inflight_limit, 0);
+            assert!(config.inflight_limit_is_explicit);
+
+            config.validate().expect("zero should normalize");
+
+            assert_eq!(config.inflight_limit, config.max_batch_size);
+            assert!(config.inflight_limit_is_explicit);
+        }
+    }
+
+    #[test]
+    fn serialization_omits_inflight_limit_provenance() {
+        let config = Config {
+            inflight_limit_is_explicit: true,
+            ..Config::default()
+        };
+
+        let yaml = serde_yaml::to_string(&config).expect("config should serialize as YAML");
+        let json = serde_json::to_string(&config).expect("config should serialize as JSON");
+
+        assert!(!yaml.contains("inflight_limit_is_explicit"));
+        assert!(!json.contains("inflight_limit_is_explicit"));
+    }
 
     #[test]
     fn validates_and_deduplicates_ipv4_nameservers() {
@@ -839,7 +958,7 @@ mod tests {
 
         assert_eq!(config.retry_timeout, Duration::from_millis(300));
         assert_eq!(config.retries, 4);
-        assert_eq!(config.inflight_limit, 4096);
+        assert_eq!(config.inflight_limit, 16_384);
         assert_eq!(config.poll_timeout_ms, 0);
         assert!(!config.adaptive_traffic);
     }

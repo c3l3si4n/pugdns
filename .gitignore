@@ -13,3 +13,10 @@ metrics*.json
 *.log
 *.pprof
 target/
+
+# Local benchmarking / autoresearch harness (not part of the tool)
+.claude/
+autoresearch*
+*bench*
+benchmarks/
+src/bin/

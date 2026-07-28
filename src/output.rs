@@ -11,8 +11,8 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::dnsmsg::{JsonDnsRecord, JsonDnsResult, response_code_u16};
 
-const WRITER_QUEUE_CAPACITY: usize = 16_384;
-const WRITER_BUFFER_BYTES: usize = 64 * 1024;
+const WRITER_QUEUE_CAPACITY: usize = 65_536;
+const WRITER_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Result writer statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -345,5 +345,20 @@ mod tests {
         assert_eq!(value["ns_records"][0]["name"], "child.example.");
         assert_eq!(value["ns_records"][0]["rtype"], "NS");
         assert_eq!(value["ns_records"][0]["data"], "ns1.child.example.");
+    }
+
+    #[test]
+    fn json_mode_empty_sections_is_exact_jsonl() {
+        let message = Message::new(7, MessageType::Response, OpCode::Query);
+        let result = WriterResult::new("empty.example", message);
+        let mut output = Vec::new();
+
+        write_json_result(&mut output, &result).expect("json result should write");
+
+        assert_eq!(
+            output,
+            br#"{"name":"empty.example.","rcode":0,"rcode_text":"No Error","truncated":false,"answers":[],"authorities":[],"additionals":[],"records":[],"ns_records":[]}
+"#
+        );
     }
 }

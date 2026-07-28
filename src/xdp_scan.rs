@@ -24,7 +24,8 @@ use thiserror::Error;
 use crate::config::{Config, QueryType};
 use crate::dns_wire::{QueryOptions, SameApexQueryEncoder, write_query_payload};
 use crate::dnsmsg::{
-    hickory_name_matches, normalize_dns_name, normalize_dns_name_owned, parse_message,
+    hickory_name_matches, normalize_dns_name, normalize_dns_name_owned,
+    parse_canonical_nxdomain_soa, parse_message,
 };
 use crate::input::{DomainSource, InputError};
 use crate::output::{OutputError, ResultWriter, WriterResult, WriterStats};
@@ -62,6 +63,7 @@ const PUGDNS_MIN_DNS_SOURCE_PORT: u16 = 61_000;
 const PUGDNS_MAX_DNS_SOURCE_PORT: u16 = 65_535;
 const MAX_PENDING_DNS_IDS: usize = u16::MAX as usize;
 const RECURSIVE_PENDING_SLOT_COUNT: usize = MAX_PENDING_DNS_IDS + 1;
+const RECURSIVE_AUTO_MAX_INFLIGHT: usize = 16_384;
 const WARM_CACHE_WRITE_INTERVAL_ENV: &str = "PUGDNS_WARM_CACHE_WRITE_INTERVAL_SECS";
 const SELECTIVE_DNS_XDP_OBJECT: &[u8] =
     include_bytes_aligned!(concat!(env!("OUT_DIR"), "/selective_dns_xdp.o"));
@@ -151,8 +153,8 @@ pub fn run_recursive_xdp_scan(
     })?;
     let mut queue_head = 0usize;
 
-    let inflight_limit = recursive_inflight_limit(config, nameservers.len());
-    let retry_limit = recursive_retry_limit(config, inflight_limit);
+    let mut inflight_controller = RecursiveInflightController::new(config, Instant::now());
+    let retry_limit = recursive_retry_limit(config, recursive_inflight_limit(config));
     let mut pending = RecursivePendingMap::new();
     let mut retry_history = RecursiveRetryHistory::with_hasher(BuildIdentityHasher);
     let same_apex_encoder = build_same_apex_encoder(&queue);
@@ -195,7 +197,7 @@ pub fn run_recursive_xdp_scan(
     let mut next_retry_due = None;
 
     while queue_head < queue.len() || !pending.is_empty() {
-        while pending.len() < inflight_limit && queue_head < queue.len() {
+        while pending.len() < inflight_controller.window() && queue_head < queue.len() {
             let mut domain = std::mem::take(&mut queue[queue_head]);
             queue_head += 1;
             if let Some(seen) = &mut seen
@@ -288,6 +290,7 @@ pub fn run_recursive_xdp_scan(
             config.adaptive_traffic,
             config.adaptive_ewma_alpha,
             config.output_mode == "names",
+            same_apex_encoder.as_ref(),
         )?;
         retry_due_queries(
             config,
@@ -310,6 +313,14 @@ pub fn run_recursive_xdp_scan(
             recursive_edns,
             &mut final_retry_domains,
         )?;
+        inflight_controller.evaluate(
+            Instant::now(),
+            pending.len(),
+            counters.successful,
+            resolver_pool.total_timeouts,
+            network.tx_drops,
+            config,
+        );
         if pending.is_empty()
             && queue_head >= queue.len()
             && final_retry_rounds > 0
@@ -683,6 +694,7 @@ fn drain_xdp_responses(
     adaptive_traffic: bool,
     ewma_alpha: f64,
     names_output: bool,
+    same_apex_encoder: Option<&SameApexQueryEncoder>,
 ) -> Result<usize, XdpScanError> {
     let mut write_error = None;
     let mut drained_events = 0usize;
@@ -710,12 +722,33 @@ fn drain_xdp_responses(
             pending.insert(key, query);
             return;
         }
-        match recursive_wire_question_match(
-            &payload,
-            &query.domain,
-            query.query_type,
-            query.query_class,
-        ) {
+        let question_match = if query.query_type == QueryType::A {
+            same_apex_encoder
+                .and_then(|encoder| encoder.recursive_a_question_matches(&payload, &query.domain))
+                .map(|matched| {
+                    if matched {
+                        WireQuestionMatch::Match
+                    } else {
+                        WireQuestionMatch::Mismatch
+                    }
+                })
+                .unwrap_or_else(|| {
+                    recursive_wire_question_match(
+                        &payload,
+                        &query.domain,
+                        query.query_type,
+                        query.query_class,
+                    )
+                })
+        } else {
+            recursive_wire_question_match(
+                &payload,
+                &query.domain,
+                query.query_type,
+                query.query_class,
+            )
+        };
+        match question_match {
             WireQuestionMatch::Match => {}
             WireQuestionMatch::Mismatch => {
                 pending.insert(key, query);
@@ -757,7 +790,15 @@ fn drain_xdp_responses(
             }
             return;
         }
-        match parse_message(&payload) {
+        let canonical_message = (query.query_type == QueryType::A)
+            .then_some(same_apex_encoder)
+            .flatten()
+            .and_then(|encoder| encoder.recursive_a_question_end(&payload, &query.domain))
+            .and_then(|question_end| parse_canonical_nxdomain_soa(&payload, question_end));
+        let parsed_message = canonical_message
+            .map(Ok)
+            .unwrap_or_else(|| parse_message(&payload));
+        match parsed_message {
             Ok(message) => {
                 record_recursive_success(
                     &query,
@@ -1822,6 +1863,7 @@ struct RecursiveResolverPool {
     states: Vec<RecursiveResolverState>,
     total_in_flight: u64,
     total_selections: u64,
+    total_timeouts: u64,
 }
 
 impl RecursiveResolverPool {
@@ -1830,6 +1872,7 @@ impl RecursiveResolverPool {
             states: vec![RecursiveResolverState::new(); len],
             total_in_flight: 0,
             total_selections: 0,
+            total_timeouts: 0,
         }
     }
 
@@ -1888,6 +1931,7 @@ impl RecursiveResolverPool {
             return;
         };
         state.timeouts = state.timeouts.saturating_add(1);
+        self.total_timeouts = self.total_timeouts.saturating_add(1);
         recursive_record_abandoned(state, &mut self.total_in_flight);
         state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
         state.ewma_success = recursive_ewma(state.ewma_success, 0.0, alpha);
@@ -2089,13 +2133,108 @@ fn recursive_resolver_selection_power(config: &Config) -> usize {
     }
 }
 
-fn recursive_inflight_limit(config: &Config, resolver_count: usize) -> usize {
-    let configured = config.inflight_limit.min(MAX_PENDING_DNS_IDS);
-    if !config.adaptive_traffic || resolver_count == 0 {
-        return configured;
+fn recursive_inflight_limit(config: &Config) -> usize {
+    config.inflight_limit.clamp(1, MAX_PENDING_DNS_IDS)
+}
+
+struct RecursiveInflightController {
+    window: usize,
+    min_window: usize,
+    max_window: usize,
+    increase_step: usize,
+    decrease: f64,
+    interval: Duration,
+    next_evaluation: Instant,
+    previous_successful: u64,
+    previous_timeouts: u64,
+    previous_tx_drops: u64,
+}
+
+impl RecursiveInflightController {
+    fn new(config: &Config, now: Instant) -> Self {
+        let fixed_limit = recursive_inflight_limit(config);
+        let (min_window, window, max_window) =
+            if !config.adaptive_traffic {
+                (fixed_limit, fixed_limit, fixed_limit)
+            } else if config.inflight_limit_is_explicit {
+                let max_window = config
+                    .adaptive_max_inflight
+                    .clamp(1, fixed_limit);
+                let min_window = config
+                    .adaptive_min_inflight
+                    .clamp(1, max_window);
+                let window = if config.adaptive_start_inflight == 0 {
+                    min_window
+                } else {
+                    config
+                        .adaptive_start_inflight
+                        .clamp(min_window, max_window)
+                };
+                (min_window, window, max_window)
+            } else {
+                let max_window = RECURSIVE_AUTO_MAX_INFLIGHT.min(MAX_PENDING_DNS_IDS);
+                let min_window = config
+                    .adaptive_min_inflight
+                    .clamp(1, max_window);
+                let window = config.inflight_limit.clamp(min_window, max_window);
+                (min_window, window, max_window)
+            };
+        let interval = config.adaptive_interval;
+        Self {
+            window,
+            min_window,
+            max_window,
+            increase_step: config.adaptive_increase_step,
+            decrease: config.adaptive_decrease,
+            interval,
+            next_evaluation: now.checked_add(interval).unwrap_or(now),
+            previous_successful: 0,
+            previous_timeouts: 0,
+            previous_tx_drops: 0,
+        }
     }
-    let pool_cap = resolver_count.saturating_mul(8192).max(MAX_PENDING_DNS_IDS);
-    configured.min(pool_cap)
+
+    fn window(&self) -> usize {
+        self.window
+    }
+
+    fn evaluate(
+        &mut self,
+        now: Instant,
+        pending: usize,
+        successful: u64,
+        total_timeouts: u64,
+        total_tx_drops: u64,
+        config: &Config,
+    ) {
+        if now < self.next_evaluation {
+            return;
+        }
+        self.next_evaluation = now.checked_add(self.interval).unwrap_or(now);
+
+        let answers = successful.saturating_sub(self.previous_successful);
+        let timeouts = total_timeouts.saturating_sub(self.previous_timeouts);
+        self.previous_successful = successful;
+        self.previous_timeouts = total_timeouts;
+        self.previous_tx_drops = total_tx_drops;
+
+        let observations = answers.saturating_add(timeouts);
+        let unhealthy = observations > 0
+            && ((timeouts as f64 / observations as f64) >= config.adaptive_retry_high
+                || (answers as f64 / observations as f64) < config.adaptive_answer_low);
+        if unhealthy {
+            self.window = ((self.window as f64 * self.decrease) as usize)
+                .clamp(self.min_window, self.max_window);
+        } else if answers > 0
+            && pending as f64 >= config.adaptive_queue_high * self.window as f64
+        {
+            self.window = self
+                .window
+                .saturating_add(self.increase_step)
+                .min(self.max_window);
+        }
+        debug_assert!((1..=MAX_PENDING_DNS_IDS).contains(&self.window));
+    }
 }
 
 fn recursive_retry_limit(config: &Config, inflight_limit: usize) -> usize {
@@ -5032,16 +5171,381 @@ mod tests {
         assert_eq!(next_source_port, PUGDNS_MIN_DNS_SOURCE_PORT + 2);
     }
 
+    fn recursive_controller_config() -> Config {
+        Config {
+            inflight_limit: 4_096,
+            inflight_limit_is_explicit: false,
+            adaptive_traffic: true,
+            adaptive_min_inflight: 1_024,
+            adaptive_start_inflight: 0,
+            adaptive_max_inflight: 16_384,
+            adaptive_increase_step: 8_192,
+            adaptive_decrease: 0.5,
+            adaptive_interval: Duration::from_millis(50),
+            adaptive_queue_high: 0.85,
+            adaptive_retry_high: 0.8,
+            adaptive_answer_low: 0.25,
+            ..Config::default()
+        }
+    }
+
     #[test]
-    fn recursive_inflight_limit_is_capped_by_dns_id_space() {
+    fn recursive_inflight_controller_keeps_explicit_nonadaptive_limit_fixed() {
+        let now = Instant::now();
         let config = Config {
             inflight_limit: usize::MAX,
+            inflight_limit_is_explicit: true,
             adaptive_traffic: false,
-            ..Config::default()
+            ..recursive_controller_config()
+        };
+        let mut controller = RecursiveInflightController::new(&config, now);
+
+        assert_eq!(recursive_inflight_limit(&config), MAX_PENDING_DNS_IDS);
+        assert_eq!(controller.window(), MAX_PENDING_DNS_IDS);
+        assert_eq!(controller.min_window, MAX_PENDING_DNS_IDS);
+        assert_eq!(controller.max_window, MAX_PENDING_DNS_IDS);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            MAX_PENDING_DNS_IDS,
+            0,
+            u64::MAX,
+            u64::MAX,
+            &config,
+        );
+        assert_eq!(controller.window(), MAX_PENDING_DNS_IDS);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_keeps_production_default_fixed() {
+        let now = Instant::now();
+        let mut config = Config::default();
+        config.validate().expect("default config should validate");
+        assert!(!config.inflight_limit_is_explicit);
+        assert!(!config.adaptive_traffic);
+
+        let mut controller = RecursiveInflightController::new(&config, now);
+        assert_eq!(controller.min_window, 16_384);
+        assert_eq!(controller.window(), 16_384);
+        assert_eq!(controller.max_window, 16_384);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            16_384,
+            0,
+            1,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 16_384);
+        controller.evaluate(
+            now + config.adaptive_interval * 2,
+            11_468,
+            0,
+            2,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 16_384);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_observes_cadence_and_holds_without_evidence() {
+        let now = Instant::now();
+        let config = recursive_controller_config();
+        let mut controller = RecursiveInflightController::new(&config, now);
+
+        controller.evaluate(
+            now + config.adaptive_interval - Duration::from_nanos(1),
+            controller.window(),
+            0,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 4_096);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            controller.window(),
+            0,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 4_096);
+
+        controller.evaluate(
+            now + (config.adaptive_interval * 2) - Duration::from_nanos(1),
+            controller.window(),
+            100,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 4_096);
+        controller.evaluate(
+            now + config.adaptive_interval * 2,
+            controller.window(),
+            100,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 12_288);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_grows_healthy_implicit_window_to_automatic_ceiling() {
+        let now = Instant::now();
+        let mut config = recursive_controller_config();
+        config.adaptive_min_inflight = 4_096;
+        let mut controller = RecursiveInflightController::new(&config, now);
+        assert_eq!(controller.window(), 4_096);
+        assert_eq!(controller.max_window, RECURSIVE_AUTO_MAX_INFLIGHT);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            4_096,
+            100,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 12_288);
+        controller.evaluate(
+            now + config.adaptive_interval * 2,
+            12_288,
+            200,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 16_384);
+        controller.evaluate(
+            now + config.adaptive_interval * 3,
+            16_384,
+            300,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 16_384);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_ignores_ring_drop_backpressure() {
+        let now = Instant::now();
+        let config = recursive_controller_config();
+        let mut controller = RecursiveInflightController::new(&config, now);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            4_096,
+            100,
+            0,
+            1,
+            &config,
+        );
+        assert_eq!(controller.window(), 12_288);
+        controller.evaluate(
+            now + config.adaptive_interval * 2,
+            12_288,
+            200,
+            0,
+            1,
+            &config,
+        );
+        assert_eq!(controller.window(), 16_384);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_applies_timeout_and_answer_thresholds() {
+        let now = Instant::now();
+        let mut retry_config = recursive_controller_config();
+        retry_config.adaptive_retry_high = 0.5;
+        retry_config.adaptive_answer_low = 0.0;
+        retry_config.adaptive_increase_step = 500;
+        let mut retry_controller = RecursiveInflightController::new(&retry_config, now);
+        retry_controller.evaluate(
+            now + retry_config.adaptive_interval,
+            4_096,
+            5,
+            5,
+            0,
+            &retry_config,
+        );
+        assert_eq!(retry_controller.window(), 2_048);
+
+        let mut answer_config = retry_config;
+        answer_config.adaptive_retry_high = 1.0;
+        answer_config.adaptive_answer_low = 0.5;
+        let mut answer_controller = RecursiveInflightController::new(&answer_config, now);
+        answer_controller.evaluate(
+            now + answer_config.adaptive_interval,
+            4_096,
+            1,
+            3,
+            0,
+            &answer_config,
+        );
+        assert_eq!(answer_controller.window(), 2_048);
+
+        answer_config.adaptive_answer_low = 0.25;
+        let mut equal_controller = RecursiveInflightController::new(&answer_config, now);
+        equal_controller.evaluate(
+            now + answer_config.adaptive_interval,
+            4_096,
+            1,
+            3,
+            0,
+            &answer_config,
+        );
+        assert_eq!(equal_controller.window(), 4_596);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_clamps_floor_and_all_ceilings() {
+        let now = Instant::now();
+        let mut floor_config = recursive_controller_config();
+        floor_config.inflight_limit_is_explicit = true;
+        floor_config.adaptive_traffic = true;
+        floor_config.inflight_limit = 100;
+        floor_config.adaptive_min_inflight = 60;
+        floor_config.adaptive_start_inflight = 100;
+        floor_config.adaptive_max_inflight = 100;
+        let mut floor_controller = RecursiveInflightController::new(&floor_config, now);
+        floor_controller.evaluate(
+            now + floor_config.adaptive_interval,
+            100,
+            0,
+            1,
+            0,
+            &floor_config,
+        );
+        assert_eq!(floor_controller.window(), 60);
+
+        let explicit_zero = Config {
+            inflight_limit: 0,
+            inflight_limit_is_explicit: true,
+            adaptive_traffic: false,
+            ..recursive_controller_config()
         };
         assert_eq!(
-            recursive_inflight_limit(&config, 1),
-            MAX_PENDING_DNS_IDS
+            RecursiveInflightController::new(&explicit_zero, now).window(),
+            1
+        );
+
+        let implicit_large = Config {
+            inflight_limit: usize::MAX,
+            adaptive_min_inflight: usize::MAX,
+            ..recursive_controller_config()
+        };
+        let implicit_controller = RecursiveInflightController::new(&implicit_large, now);
+        assert_eq!(implicit_controller.min_window, RECURSIVE_AUTO_MAX_INFLIGHT);
+        assert_eq!(implicit_controller.window(), RECURSIVE_AUTO_MAX_INFLIGHT);
+        assert_eq!(implicit_controller.max_window, RECURSIVE_AUTO_MAX_INFLIGHT);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_uses_saturating_counter_deltas() {
+        let now = Instant::now();
+        let config = recursive_controller_config();
+        let mut controller = RecursiveInflightController::new(&config, now);
+        controller.previous_successful = u64::MAX;
+        controller.previous_timeouts = u64::MAX;
+        controller.previous_tx_drops = u64::MAX;
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            controller.window(),
+            0,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 4_096);
+        assert_eq!(controller.previous_successful, 0);
+        assert_eq!(controller.previous_timeouts, 0);
+        assert_eq!(controller.previous_tx_drops, 0);
+
+        controller.evaluate(
+            now + config.adaptive_interval * 2,
+            controller.window(),
+            1,
+            0,
+            0,
+            &config,
+        );
+        assert_eq!(controller.window(), 12_288);
+    }
+
+    #[test]
+    fn recursive_inflight_controller_caps_explicit_adaptive_range() {
+        let now = Instant::now();
+        let mut config = recursive_controller_config();
+        config.inflight_limit = 6_000;
+        config.inflight_limit_is_explicit = true;
+        config.adaptive_traffic = true;
+        config.adaptive_min_inflight = 4_000;
+        config.adaptive_start_inflight = 10_000;
+        config.adaptive_max_inflight = 20_000;
+
+        let controller = RecursiveInflightController::new(&config, now);
+        assert_eq!(controller.min_window, 4_000);
+        assert_eq!(controller.window(), 6_000);
+        assert_eq!(controller.max_window, 6_000);
+
+        config.adaptive_start_inflight = 0;
+        let controller = RecursiveInflightController::new(&config, now);
+        assert_eq!(controller.window(), 4_000);
+    }
+
+    #[test]
+    fn recursive_inflight_decrease_leaves_pending_ownership_unchanged() {
+        let now = Instant::now();
+        let mut config = recursive_controller_config();
+        config.inflight_limit = 100;
+        config.inflight_limit_is_explicit = true;
+        config.adaptive_traffic = true;
+        config.adaptive_min_inflight = 10;
+        config.adaptive_start_inflight = 100;
+        config.adaptive_max_inflight = 100;
+        let mut controller = RecursiveInflightController::new(&config, now);
+        let first_key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT, 31);
+        let second_key = active_query_key(PUGDNS_MIN_DNS_SOURCE_PORT + 1, 32);
+        let mut first = recursive_test_query(0, 0);
+        first.domain = "first.example.".to_owned();
+        let mut second = recursive_test_query(1, 1);
+        second.domain = "second.example.".to_owned();
+        let mut pending = RecursivePendingMap::new();
+        pending.insert(first_key, first);
+        pending.insert(second_key, second);
+
+        controller.evaluate(
+            now + config.adaptive_interval,
+            pending.len(),
+            0,
+            1,
+            0,
+            &config,
+        );
+
+        assert_eq!(controller.window(), 50);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            pending
+                .iter()
+                .find(|(key, _)| **key == first_key)
+                .map(|(_, query)| (query.domain.as_str(), query.server_index, query.attempts)),
+            Some(("first.example.", 0, 0))
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .find(|(key, _)| **key == second_key)
+                .map(|(_, query)| (query.domain.as_str(), query.server_index, query.attempts)),
+            Some(("second.example.", 1, 1))
         );
     }
 
@@ -5148,6 +5652,7 @@ mod tests {
         assert_eq!(current.srtt, None);
         assert_eq!(current.ewma_success, 0.5);
         assert_eq!(resolver_pool.total_in_flight, 0);
+        assert_eq!(resolver_pool.total_timeouts, 1);
         assert!(retry_history.is_empty());
     }
 

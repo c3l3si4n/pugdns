@@ -1,7 +1,9 @@
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -27,6 +29,59 @@ pub enum DnsMessageError {
     NotDnsUdp,
 }
 
+/// Decode the canonical direct-authoritative NXDOMAIN-with-SOA response shape
+/// after its question has already been matched against the pending query.
+///
+/// Returns `None` for every other response shape so the caller can fall back to
+/// the general Hickory message decoder.
+pub(crate) fn parse_canonical_nxdomain_soa(
+    payload: &[u8],
+    question_end: usize,
+) -> Option<Message> {
+    if payload.len() < 12 || question_end < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([payload[2], payload[3]]);
+    if flags & 0x8000 == 0
+        || flags & 0x7800 != 0
+        || flags & 0x000f != 3
+        || u16::from_be_bytes([payload[4], payload[5]]) != 1
+        || u16::from_be_bytes([payload[6], payload[7]]) != 0
+        || u16::from_be_bytes([payload[8], payload[9]]) != 1
+        || u16::from_be_bytes([payload[10], payload[11]]) != 0
+    {
+        return None;
+    }
+
+    let mut decoder = BinDecoder::new(payload);
+    let header = Header::read(&mut decoder).ok()?;
+    decoder
+        .read_slice(question_end.checked_sub(decoder.index())?)
+        .ok()?;
+    let (authorities, edns, signature) =
+        Message::read_records(&mut decoder, 1, false, OpCode::Query).ok()?;
+    if !decoder.is_empty()
+        || authorities.len() != 1
+        || edns.is_some()
+        || signature.is_some()
+    {
+        return None;
+    }
+    let authority = &authorities[0];
+    if authority.record_type() != RecordType::SOA || authority.dns_class != DNSClass::IN {
+        return None;
+    }
+
+    let mut message = Message::new(
+        header.metadata.id,
+        header.metadata.message_type,
+        header.metadata.op_code,
+    );
+    message.metadata = header.metadata;
+    message.authorities = authorities;
+    Some(message)
+}
+
 /// JSONL output for one DNS response.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonDnsResult {
@@ -35,7 +90,7 @@ pub struct JsonDnsResult {
     /// Numeric response code.
     pub rcode: u16,
     /// Response code text.
-    pub rcode_text: String,
+    pub rcode_text: &'static str,
     /// Whether the response was truncated.
     pub truncated: bool,
     /// Answer-section records rendered in presentation format.
@@ -69,7 +124,7 @@ impl JsonDnsResult {
         Self {
             name: record.name.clone(),
             rcode: 0,
-            rcode_text: "NOERROR".to_owned(),
+            rcode_text: "NOERROR",
             truncated: false,
             answers: Vec::new(),
             authorities: Vec::new(),
@@ -90,18 +145,56 @@ impl JsonDnsResult {
     ///
     /// JSON-serializable response summary.
     pub fn from_message(fallback_name: &str, message: &Message) -> Self {
-        let name = normalize_dns_name(fallback_name);
+        Self::from_message_with_name(normalize_dns_name(fallback_name), message)
+    }
+
+    /// Build a JSON result when the fallback name is already a normalized FQDN.
+    #[cfg(test)]
+    pub(crate) fn from_normalized_message(fallback_name: &str, message: &Message) -> Self {
+        debug_assert!(
+            !fallback_name.is_empty()
+                && fallback_name == fallback_name.trim()
+                && fallback_name.ends_with('.')
+                && !fallback_name.bytes().any(|byte| byte.is_ascii_uppercase()),
+            "normalized fallback name must be a lowercase FQDN"
+        );
+        Self::from_message_with_name(fallback_name.to_owned(), message)
+    }
+
+    fn from_message_with_name(name: String, message: &Message) -> Self {
         let rcode = response_code_u16(message.metadata.response_code);
+        let (answers, authorities, additionals, records, ns_records) = if message
+            .answers
+            .is_empty()
+            && message.authorities.is_empty()
+            && message.additionals.is_empty()
+        {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            (
+                message.answers.iter().map(record_to_string).collect(),
+                message.authorities.iter().map(record_to_string).collect(),
+                message.additionals.iter().map(record_to_string).collect(),
+                message.answers.iter().map(json_record).collect(),
+                json_ns_records(message),
+            )
+        };
         Self {
             name,
             rcode,
-            rcode_text: message.metadata.response_code.to_string(),
+            rcode_text: message.metadata.response_code.to_str(),
             truncated: message.metadata.truncation,
-            answers: message.answers.iter().map(record_to_string).collect(),
-            authorities: message.authorities.iter().map(record_to_string).collect(),
-            additionals: message.additionals.iter().map(record_to_string).collect(),
-            records: message.answers.iter().map(json_record).collect(),
-            ns_records: json_ns_records(message),
+            answers,
+            authorities,
+            additionals,
+            records,
+            ns_records,
         }
     }
 }
@@ -390,8 +483,8 @@ pub fn json_ns_records(message: &Message) -> Vec<JsonDnsRecord> {
         .answers
         .iter()
         .chain(message.authorities.iter())
+        .filter(|record| record.record_type() == RecordType::NS)
         .map(json_record)
-        .filter(|record| record.rtype == "NS")
         .filter(|record| seen.insert((record.name.clone(), record.data.clone())))
         .collect()
 }
@@ -605,7 +698,10 @@ fn normalized_name_consumed(name: &[u8], offset: usize) -> bool {
 }
 
 fn record_to_string(record: &Record) -> String {
-    record.to_string()
+    let mut rendered = String::with_capacity(128);
+    write!(&mut rendered, "{record}")
+        .expect("formatting a DNS record into a String should not fail");
+    rendered
 }
 
 fn json_record(record: &Record) -> JsonDnsRecord {
@@ -630,7 +726,7 @@ fn normalize_record_data(rtype: RecordType, data: &str) -> String {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use hickory_proto::rr::rdata::{A, AAAA, CNAME};
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME, NS, SOA, TXT};
 
     use super::*;
 
@@ -754,4 +850,333 @@ mod tests {
         assert_eq!(result.records[0].rtype, "AAAA");
         assert_eq!(result.records[0].data, address.to_string());
     }
+
+    #[test]
+    fn json_response_code_text_matches_display_without_ownership() {
+        let response_codes = [
+            ResponseCode::NoError,
+            ResponseCode::FormErr,
+            ResponseCode::ServFail,
+            ResponseCode::NXDomain,
+            ResponseCode::NotImp,
+            ResponseCode::Refused,
+            ResponseCode::YXDomain,
+            ResponseCode::YXRRSet,
+            ResponseCode::NXRRSet,
+            ResponseCode::NotAuth,
+            ResponseCode::NotZone,
+            ResponseCode::BADVERS,
+            ResponseCode::BADSIG,
+            ResponseCode::BADKEY,
+            ResponseCode::BADTIME,
+            ResponseCode::BADMODE,
+            ResponseCode::BADNAME,
+            ResponseCode::BADALG,
+            ResponseCode::BADTRUNC,
+            ResponseCode::BADCOOKIE,
+            ResponseCode::Unknown(4_095),
+        ];
+
+        for response_code in response_codes {
+            let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+            message.metadata.response_code = response_code;
+            let result = JsonDnsResult::from_message("example.com", &message);
+            let expected = response_code.to_string();
+
+            assert_eq!(result.rcode_text, expected);
+            assert_eq!(
+                serde_json::to_value(&result).expect("result should serialize")["rcode_text"],
+                expected
+            );
+        }
+
+        let discovered = JsonDnsResult::from_discovered_ns(JsonDnsRecord::ns(
+            "example.com",
+            "ns1.example.com",
+        ));
+        assert_eq!(discovered.rcode_text, "NOERROR");
+        assert_eq!(
+            serde_json::to_value(&discovered).expect("discovered NS should serialize")
+                ["rcode_text"],
+            "NOERROR"
+        );
+    }
+
+    #[test]
+    fn normalized_message_constructor_matches_general_json_and_owns_name() {
+        let mut source = "00abcdef.google.com.".to_owned();
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NXDomain;
+
+        let general = JsonDnsResult::from_message(&source, &message);
+        let normalized = JsonDnsResult::from_normalized_message(&source, &message);
+        assert_eq!(
+            serde_json::to_vec(&normalized).expect("normalized result should serialize"),
+            serde_json::to_vec(&general).expect("general result should serialize")
+        );
+
+        source.clear();
+        drop(source);
+        assert_eq!(normalized.name, "00abcdef.google.com.");
+    }
+
+    #[test]
+    fn message_constructor_preserves_individually_nonempty_sections() {
+        let answer = Record::from_rdata(
+            Name::from_ascii("answer.example.").expect("answer name should parse"),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 10))),
+        );
+        let answer_text = answer.to_string();
+        let mut answer_message = Message::new(7, MessageType::Response, OpCode::Query);
+        answer_message.add_answer(answer);
+        let answer_result = JsonDnsResult::from_message("answer.example.", &answer_message);
+        assert_eq!(answer_result.answers, vec![answer_text]);
+        assert!(answer_result.authorities.is_empty());
+        assert!(answer_result.additionals.is_empty());
+        assert_eq!(
+            answer_result.records,
+            vec![JsonDnsRecord {
+                name: "answer.example.".to_owned(),
+                rtype: "A".to_owned(),
+                ttl: Some(60),
+                data: "192.0.2.10".to_owned(),
+            }]
+        );
+        assert!(answer_result.ns_records.is_empty());
+
+        let additional = Record::from_rdata(
+            Name::from_ascii("additional.example.").expect("additional name should parse"),
+            30,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 11))),
+        );
+        let additional_text = additional.to_string();
+        let mut additional_message = Message::new(7, MessageType::Response, OpCode::Query);
+        additional_message.add_additional(additional);
+        let additional_result =
+            JsonDnsResult::from_message("additional.example.", &additional_message);
+        assert!(additional_result.answers.is_empty());
+        assert!(additional_result.authorities.is_empty());
+        assert_eq!(additional_result.additionals, vec![additional_text]);
+        assert!(additional_result.records.is_empty());
+        assert!(additional_result.ns_records.is_empty());
+    }
+
+    #[test]
+    fn mixed_sections_preserve_output_and_ordered_ns_deduplication() {
+        let answer_a = Record::from_rdata(
+            Name::from_ascii("A.Example.").expect("answer owner should parse"),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 20))),
+        );
+        let answer_ns = Record::from_rdata(
+            Name::from_ascii("Zone.Example.").expect("NS owner should parse"),
+            60,
+            RData::NS(NS(
+                Name::from_ascii("NS1.Example.").expect("NS target should parse"),
+            )),
+        );
+        let authority_a = Record::from_rdata(
+            Name::from_ascii("Other.Example.").expect("authority owner should parse"),
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 21))),
+        );
+        let duplicate_ns = Record::from_rdata(
+            Name::from_ascii("zone.example.").expect("duplicate owner should parse"),
+            300,
+            RData::NS(NS(
+                Name::from_ascii("ns1.example.").expect("duplicate target should parse"),
+            )),
+        );
+        let distinct_ns = Record::from_rdata(
+            Name::from_ascii("ZONE.EXAMPLE.").expect("distinct owner should parse"),
+            300,
+            RData::NS(NS(
+                Name::from_ascii("NS2.Example.").expect("distinct target should parse"),
+            )),
+        );
+        let answer_strings = vec![answer_a.to_string(), answer_ns.to_string()];
+        let authority_strings = vec![
+            authority_a.to_string(),
+            duplicate_ns.to_string(),
+            distinct_ns.to_string(),
+        ];
+
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_answer(answer_a);
+        message.add_answer(answer_ns);
+        message.add_authority(authority_a);
+        message.add_authority(duplicate_ns);
+        message.add_authority(distinct_ns);
+
+        let result = JsonDnsResult::from_message("zone.example.", &message);
+        assert_eq!(result.answers, answer_strings);
+        assert_eq!(result.authorities, authority_strings);
+        assert!(result.additionals.is_empty());
+        assert_eq!(
+            result.records,
+            vec![
+                JsonDnsRecord {
+                    name: "a.example.".to_owned(),
+                    rtype: "A".to_owned(),
+                    ttl: Some(60),
+                    data: "192.0.2.20".to_owned(),
+                },
+                JsonDnsRecord {
+                    name: "zone.example.".to_owned(),
+                    rtype: "NS".to_owned(),
+                    ttl: Some(60),
+                    data: "ns1.example.".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            result.ns_records,
+            vec![
+                JsonDnsRecord {
+                    name: "zone.example.".to_owned(),
+                    rtype: "NS".to_owned(),
+                    ttl: Some(60),
+                    data: "ns1.example.".to_owned(),
+                },
+                JsonDnsRecord {
+                    name: "zone.example.".to_owned(),
+                    rtype: "NS".to_owned(),
+                    ttl: Some(300),
+                    data: "ns2.example.".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn record_to_string_matches_display_with_and_without_capacity_growth() {
+        let soa = Record::from_rdata(
+            Name::from_ascii("google.com.").expect("SOA owner should parse"),
+            60,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.google.com.").expect("SOA primary should parse"),
+                Name::from_ascii("dns-admin.google.com.").expect("SOA contact should parse"),
+                945_616_074,
+                900,
+                900,
+                1_800,
+                60,
+            )),
+        );
+        let soa_expected = soa.to_string();
+        assert!(soa_expected.len() <= 128);
+        assert_eq!(record_to_string(&soa).as_bytes(), soa_expected.as_bytes());
+
+        let txt = Record::from_rdata(
+            Name::from_ascii("text.example.").expect("TXT owner should parse"),
+            300,
+            RData::TXT(TXT::new(vec!["x".repeat(256)])),
+        );
+        let txt_expected = txt.to_string();
+        assert!(txt_expected.len() > 128);
+        assert_eq!(record_to_string(&txt).as_bytes(), txt_expected.as_bytes());
+    }
+
+    fn direct_child_nxdomain_with_authority(authority: RData) -> Vec<u8> {
+        let mut message = Message::new(0x1234, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NXDomain;
+        message.metadata.authoritative = true;
+        message.add_query(Query::query(
+            Name::from_ascii("WwW.Google.COM.").expect("mixed-case question should parse"),
+            RecordType::A,
+        ));
+        message.add_authority(Record::from_rdata(
+            Name::from_ascii("Google.COM.").expect("authority owner should parse"),
+            60,
+            authority,
+        ));
+        message.to_vec().expect("response should encode")
+    }
+
+    fn canonical_soa_rdata() -> RData {
+        RData::SOA(SOA::new(
+            Name::from_ascii("ns1.google.com.").expect("SOA primary should parse"),
+            Name::from_ascii("dns-admin.google.com.").expect("SOA contact should parse"),
+            945_616_074,
+            900,
+            900,
+            1_800,
+            60,
+        ))
+    }
+
+    #[test]
+    fn canonical_nxdomain_soa_fast_parse_matches_general_json_semantics() {
+        let payload = direct_child_nxdomain_with_authority(canonical_soa_rdata());
+        let encoder =
+            crate::dns_wire::SameApexQueryEncoder::new("google.com.").expect("valid suffix");
+        let question_end = encoder
+            .recursive_a_question_end(&payload, "www.google.com.")
+            .expect("mixed-case wire question should match");
+
+        let fast = parse_canonical_nxdomain_soa(&payload, question_end)
+            .expect("canonical response should use fast parser");
+        let general = parse_message(&payload).expect("canonical response should generally parse");
+        let fast_json = serde_json::to_vec(&JsonDnsResult::from_normalized_message(
+            "www.google.com.",
+            &fast,
+        ))
+        .expect("fast result should serialize");
+        let general_json = serde_json::to_vec(&JsonDnsResult::from_normalized_message(
+            "www.google.com.",
+            &general,
+        ))
+        .expect("general result should serialize");
+
+        assert_eq!(fast_json, general_json);
+        assert_eq!(fast.authorities.len(), 1);
+        assert_eq!(fast.authorities[0].record_type(), RecordType::SOA);
+        assert_eq!(fast.authorities, general.authorities);
+        assert!(fast.queries.is_empty());
+        assert!(fast.answers.is_empty());
+        assert!(fast.additionals.is_empty());
+    }
+
+    #[test]
+    fn canonical_nxdomain_soa_fast_parse_rejects_other_or_malformed_shapes() {
+        let payload = direct_child_nxdomain_with_authority(canonical_soa_rdata());
+        let encoder =
+            crate::dns_wire::SameApexQueryEncoder::new("google.com.").expect("valid suffix");
+        let question_end = encoder
+            .recursive_a_question_end(&payload, "www.google.com.")
+            .expect("canonical question should match");
+
+        let mut noerror = payload.clone();
+        noerror[3] &= 0xf0;
+        assert!(parse_canonical_nxdomain_soa(&noerror, question_end).is_none());
+
+        let mut answer_count = payload.clone();
+        answer_count[7] = 1;
+        assert!(parse_canonical_nxdomain_soa(&answer_count, question_end).is_none());
+
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert!(parse_canonical_nxdomain_soa(&trailing, question_end).is_none());
+        assert!(parse_canonical_nxdomain_soa(&payload[..payload.len() - 1], question_end).is_none());
+
+        let wrong_type = direct_child_nxdomain_with_authority(RData::A(A(Ipv4Addr::new(
+            192, 0, 2, 1,
+        ))));
+        let wrong_type_question_end = encoder
+            .recursive_a_question_end(&wrong_type, "www.google.com.")
+            .expect("wrong-type response question should still match");
+        assert!(
+            parse_canonical_nxdomain_soa(&wrong_type, wrong_type_question_end).is_none()
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "normalized fallback name must be a lowercase FQDN")]
+    fn normalized_message_constructor_rejects_unnormalized_name() {
+        let message = Message::new(7, MessageType::Response, OpCode::Query);
+        let _ = JsonDnsResult::from_normalized_message("Example.COM.", &message);
+    }
+
 }

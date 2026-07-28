@@ -313,6 +313,39 @@ impl SameApexQueryEncoder {
         ))
     }
 
+    /// Return the byte offset immediately after a matching recursive A/IN question.
+    ///
+    /// Unlike [`Self::recursive_a_question_matches`], this requires exactly one
+    /// question because callers use the returned offset to decode response records.
+    pub fn recursive_a_question_end(&self, payload: &[u8], fqdn: &str) -> Option<usize> {
+        let label = self.direct_child_label(fqdn).ok().flatten()?;
+        if payload.len() < DNS_HEADER_LEN
+            || u16::from_be_bytes([payload[4], payload[5]]) != 1
+        {
+            return None;
+        }
+        let mut offset = DNS_HEADER_LEN;
+        let label_len = *payload.get(offset)?;
+        if label_len & 0xc0 != 0 || usize::from(label_len) != label.len() {
+            return None;
+        }
+        offset += 1;
+        let label_end = offset + label.len();
+        if !payload
+            .get(offset..label_end)?
+            .eq_ignore_ascii_case(label.as_bytes())
+        {
+            return None;
+        }
+        offset = label_end;
+        let tail_len = self.suffix_wire.len() + 4;
+        let packet_tail = payload.get(offset..offset + tail_len)?;
+        if !wire_eq_ignore_ascii_case(packet_tail, &self.recursive_a_tail[..tail_len]) {
+            return None;
+        }
+        Some(offset + tail_len)
+    }
+
     /// Write a query using the cached suffix when `fqdn` is a direct child.
     ///
     /// Returns `Ok(None)` when `fqdn` does not match the cached shape so callers
@@ -616,6 +649,54 @@ mod tests {
         );
         assert_eq!(
             encoder.recursive_a_question_matches(&payload[..len], "www.example."),
+            None
+        );
+
+        let qtype_offset =
+            DNS_HEADER_LEN + 1 + "www".len() + encoder.suffix_wire.len();
+        assert_eq!(
+            encoder.recursive_a_question_end(&payload[..len], "www.celes.in."),
+            Some(qtype_offset + 4)
+        );
+        assert_eq!(
+            encoder.recursive_a_question_end(&payload[..len], "old.celes.in."),
+            None
+        );
+        let mut wrong_qtype = payload;
+        wrong_qtype[qtype_offset..qtype_offset + 2].copy_from_slice(&28u16.to_be_bytes());
+        assert_eq!(
+            encoder.recursive_a_question_matches(&wrong_qtype[..len], "www.celes.in."),
+            Some(false)
+        );
+        assert_eq!(
+            encoder.recursive_a_question_end(&wrong_qtype[..len], "www.celes.in."),
+            None
+        );
+
+        let mut wrong_qclass = payload;
+        wrong_qclass[qtype_offset + 2..qtype_offset + 4]
+            .copy_from_slice(&3u16.to_be_bytes());
+        assert_eq!(
+            encoder.recursive_a_question_matches(&wrong_qclass[..len], "www.celes.in."),
+            Some(false)
+        );
+        assert_eq!(
+            encoder.recursive_a_question_matches(
+                &payload[..qtype_offset + 3],
+                "www.celes.in."
+            ),
+            None
+        );
+
+        let mut compressed = payload;
+        compressed[DNS_HEADER_LEN] = 0xc0;
+        compressed[DNS_HEADER_LEN + 1] = DNS_HEADER_LEN as u8;
+        assert_eq!(
+            encoder.recursive_a_question_matches(&compressed[..len], "www.celes.in."),
+            None
+        );
+        assert_eq!(
+            encoder.recursive_a_question_end(&compressed[..len], "www.celes.in."),
             None
         );
     }
