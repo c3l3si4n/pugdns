@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use pugdns::config::{Config, generate_example_config};
+use pugdns::config::{Config, QueryType, generate_example_config};
 use pugdns::doctor::{render_doctor, run_doctor};
 use pugdns::input::{DomainSource, read_items_from_file};
 use pugdns::report::{build_report, render_summary, write_metrics};
@@ -147,6 +147,13 @@ struct Cli {
         help = "Resolver mode: recursive or iterative"
     )]
     resolve_mode: Option<String>,
+    #[arg(
+        long = "query-type",
+        value_name = "TYPE",
+        help_heading = "Scan",
+        help = "DNS query type: A or AAAA"
+    )]
+    query_type: Option<QueryType>,
     #[arg(long = "retry-timeout", value_name = "DURATION", value_parser = parse_duration, help_heading = "Scan", help = "Retry timeout, such as 1s or 500ms")]
     retry_timeout: Option<std::time::Duration>,
     #[arg(long = "retries", value_name = "N", hide = true)]
@@ -378,6 +385,7 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     assign_string(&mut config.src_ip, &cli.src_ip);
     assign_string(&mut config.xdp_mode, &cli.xdp_mode);
     assign_string(&mut config.resolve_mode, &cli.resolve_mode);
+    assign_copy(&mut config.query_type, cli.query_type);
     assign_copy(&mut config.retry_timeout, cli.retry_timeout);
     assign_copy(&mut config.retries, cli.max_retries.or(cli.retries));
     assign_string(&mut config.iterative_cname, &cli.iterative_cname);
@@ -553,5 +561,15 @@ mod tests {
                 .expect_err("internal tuning flag should not be exposed");
             assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
+    }
+    #[test]
+    fn cli_accepts_aaaa_and_rejects_unsupported_query_types() {
+        let cli = Cli::try_parse_from(["pugdns", "--query-type", "AAAA"])
+            .expect("AAAA query type should parse");
+        assert_eq!(cli.query_type, Some(QueryType::Aaaa));
+
+        let error = Cli::try_parse_from(["pugdns", "--query-type", "MX"])
+            .expect_err("unsupported query type should be rejected");
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 }

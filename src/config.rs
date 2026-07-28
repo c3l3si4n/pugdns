@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,40 @@ use thiserror::Error;
 
 use crate::authority_budget::Ipv4Cidr;
 use crate::warm_cache::default_warm_cache_file;
+
+/// DNS record type requested by the recursive scanner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryType {
+    /// IPv4 address record.
+    #[default]
+    #[serde(rename = "A")]
+    A,
+    /// IPv6 address record.
+    #[serde(rename = "AAAA")]
+    Aaaa,
+}
+
+impl QueryType {
+    /// Return the DNS wire type code.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::A => 1,
+            Self::Aaaa => 28,
+        }
+    }
+}
+
+impl FromStr for QueryType {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "A" => Ok(Self::A),
+            "AAAA" => Ok(Self::Aaaa),
+            _ => Err("query type must be A or AAAA"),
+        }
+    }
+}
 
 /// Runtime configuration for the pugdns binary.
 ///
@@ -35,6 +70,8 @@ pub struct Config {
     pub domain: String,
     /// Resolution mode: recursive or iterative.
     pub resolve_mode: String,
+    /// DNS record type requested in recursive mode.
+    pub query_type: QueryType,
     /// Recursive retry timeout.
     #[serde(with = "humantime_serde")]
     pub retry_timeout: Duration,
@@ -225,6 +262,7 @@ impl Default for Config {
             xdp_mode: "generic".to_owned(),
             domain: String::new(),
             resolve_mode: "recursive".to_owned(),
+            query_type: QueryType::A,
             retry_timeout: Duration::from_millis(300),
             retries: 4,
             iterative_workers: 7360,
@@ -437,6 +475,9 @@ impl Config {
         match self.resolve_mode.as_str() {
             "recursive" | "iterative" => {}
             _ => return invalid("resolve mode must be recursive or iterative"),
+        }
+        if self.resolve_mode == "iterative" && self.query_type != QueryType::A {
+            return invalid("AAAA query type requires recursive resolve mode");
         }
 
         self.xdp_mode = self.xdp_mode.trim().to_ascii_lowercase();
@@ -907,5 +948,12 @@ mod tests {
             ..Config::default()
         };
         assert!(invalid.validate().is_err());
+    }
+    #[test]
+    fn query_type_parser_accepts_only_supported_dns_types() {
+        assert_eq!("A".parse::<QueryType>(), Ok(QueryType::A));
+        assert_eq!("AAAA".parse::<QueryType>(), Ok(QueryType::Aaaa));
+        assert!("aaaa".parse::<QueryType>().is_err());
+        assert!("MX".parse::<QueryType>().is_err());
     }
 }

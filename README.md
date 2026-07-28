@@ -55,9 +55,13 @@ sudo ./pugdns \
   --interface eth0 \
   --domains domains.txt \
   --nameservers resolvers.txt \
+  --query-type AAAA \
   --output results.jsonl \
   --metrics-file metrics.json
 ```
+
+Recursive scans default to `A`. Set `--query-type AAAA` for IPv6 address
+records. Iterative scans currently support `A` only.
 
 Or resolve iteratively from the DNS root without a recursive resolver list:
 

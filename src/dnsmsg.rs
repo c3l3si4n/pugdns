@@ -628,9 +628,9 @@ fn normalize_record_data(rtype: RecordType, data: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use hickory_proto::rr::rdata::{A, CNAME};
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 
     use super::*;
 
@@ -736,5 +736,22 @@ mod tests {
             first_answer_cname_target(&message),
             Some("target.example.".to_owned())
         );
+    }
+    #[test]
+    fn json_result_preserves_aaaa_record_type_and_address() {
+        let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53);
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_answer(Record::from_rdata(
+            Name::from_ascii("Host.EXAMPLE.").expect("test name should parse"),
+            60,
+            RData::AAAA(AAAA(address)),
+        ));
+
+        let result = JsonDnsResult::from_message("host.example.", &message);
+
+        assert_eq!(result.records.len(), 1);
+        assert_eq!(result.records[0].name, "host.example.");
+        assert_eq!(result.records[0].rtype, "AAAA");
+        assert_eq!(result.records[0].data, address.to_string());
     }
 }

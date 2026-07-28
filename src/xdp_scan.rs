@@ -21,7 +21,7 @@ use netring::afxdp::{XdpMode, XdpSocketBuilder};
 use smallvec::SmallVec;
 use thiserror::Error;
 
-use crate::config::Config;
+use crate::config::{Config, QueryType};
 use crate::dns_wire::{QueryOptions, SameApexQueryEncoder, write_query_payload};
 use crate::dnsmsg::{
     hickory_name_matches, normalize_dns_name, normalize_dns_name_owned, parse_message,
@@ -56,6 +56,7 @@ const MAX_DNS_PAYLOAD: usize = 1500;
 const DEFAULT_DNS_RING_POLL_TIMEOUT: Duration = Duration::from_micros(500);
 const DEFAULT_XDP_ENGINE_RING_POLL_TIMEOUT: Duration = Duration::ZERO;
 const DNS_QTYPE_A: u16 = 1;
+const DNS_QCLASS_IN: u16 = 1;
 const RECURSIVE_RESOLVER_SELECTION_POWER: usize = 4;
 const PUGDNS_MIN_DNS_SOURCE_PORT: u16 = 61_000;
 const PUGDNS_MAX_DNS_SOURCE_PORT: u16 = 65_535;
@@ -226,6 +227,7 @@ pub fn run_recursive_xdp_scan(
                 source_port,
                 dns_id,
                 next_ip_id,
+                config.query_type,
                 same_apex_encoder.as_ref(),
                 recursive_rd,
                 recursive_edns,
@@ -249,6 +251,8 @@ pub fn run_recursive_xdp_scan(
                     key,
                     PendingQuery {
                         domain,
+                        query_type: config.query_type,
+                        query_class: DNS_QCLASS_IN,
                         server_index: selected_resolver,
                         attempts: 0,
                         due,
@@ -284,7 +288,6 @@ pub fn run_recursive_xdp_scan(
             config.adaptive_traffic,
             config.adaptive_ewma_alpha,
             config.output_mode == "names",
-            same_apex_encoder.as_ref(),
         )?;
         retry_due_queries(
             config,
@@ -584,6 +587,7 @@ fn send_xdp_query(
     source_port: u16,
     dns_id: u16,
     ip_id: u16,
+    query_type: QueryType,
     same_apex_encoder: Option<&SameApexQueryEncoder>,
     recursion_desired: bool,
     edns_enabled: bool,
@@ -597,7 +601,7 @@ fn send_xdp_query(
         dns_id,
         source_port,
         ip_id,
-        DNS_QTYPE_A,
+        query_type.code(),
         recursion_desired,
         edns_enabled,
         same_apex_encoder,
@@ -679,7 +683,6 @@ fn drain_xdp_responses(
     adaptive_traffic: bool,
     ewma_alpha: f64,
     names_output: bool,
-    same_apex_encoder: Option<&SameApexQueryEncoder>,
 ) -> Result<usize, XdpScanError> {
     let mut write_error = None;
     let mut drained_events = 0usize;
@@ -697,58 +700,62 @@ fn drain_xdp_responses(
         let Some(query) = pending.remove(&key) else {
             return;
         };
+        let previous_attempt = retry_history.get(&key);
+        if !recursive_response_source_matches(
+            &query,
+            previous_attempt,
+            event.source_ip,
+            nameservers,
+        ) {
+            pending.insert(key, query);
+            return;
+        }
+        match recursive_wire_question_match(
+            &payload,
+            &query.domain,
+            query.query_type,
+            query.query_class,
+        ) {
+            WireQuestionMatch::Match => {}
+            WireQuestionMatch::Mismatch => {
+                pending.insert(key, query);
+                return;
+            }
+            WireQuestionMatch::Undecidable => {
+                let mut query = query;
+                query.due = Instant::now();
+                query.timeout_recorded = false;
+                pending.insert(key, query);
+                return;
+            }
+        }
         network.rx_packets += 1;
         network.rx_bytes += payload.len() as u64;
         if names_output {
-            let question_match = same_apex_encoder
-                .and_then(|encoder| encoder.recursive_a_question_matches(&payload, &query.domain))
-                .map(|matches| {
-                    if matches {
-                        WireQuestionMatch::Match
-                    } else {
-                        WireQuestionMatch::Mismatch
-                    }
-                })
-                .unwrap_or_else(|| wire_question_match(&payload, &query.domain, RecordType::A));
-            match question_match {
-                WireQuestionMatch::Match => {
-                    record_recursive_success(
-                        &query,
-                        key,
-                        retry_history,
-                        event.source_ip,
-                        resolver_lookup,
-                        nameservers,
-                        resolver_pool,
-                        adaptive_traffic,
-                        counters,
-                        ewma_alpha,
-                        deactivate_completed,
-                        &mut completed_keys,
-                    );
-                    let rcode = u16::from(payload[3] & 0x0f);
-                    if let Some(writer) = writer {
-                        if let Err(source) = writer.send_name(query.domain, rcode) {
-                            write_error = Some(source);
-                            return;
-                        }
-                    } else {
-                        *discard_saved = discard_saved.saturating_add(1);
-                    }
+            record_recursive_success(
+                &query,
+                key,
+                retry_history,
+                event.source_ip,
+                resolver_lookup,
+                nameservers,
+                resolver_pool,
+                adaptive_traffic,
+                counters,
+                ewma_alpha,
+                deactivate_completed,
+                &mut completed_keys,
+            );
+            let rcode = u16::from(payload[3] & 0x0f);
+            if let Some(writer) = writer {
+                if let Err(source) = writer.send_name(query.domain, rcode) {
+                    write_error = Some(source);
                     return;
                 }
-                WireQuestionMatch::Mismatch => {
-                    pending.insert(key, query);
-                    return;
-                }
-                WireQuestionMatch::Undecidable => {
-                    let mut query = query;
-                    query.due = Instant::now();
-                    query.timeout_recorded = false;
-                    pending.insert(key, query);
-                    return;
-                }
+            } else {
+                *discard_saved = discard_saved.saturating_add(1);
             }
+            return;
         }
         match parse_message(&payload) {
             Ok(message) => {
@@ -838,6 +845,22 @@ fn record_recursive_success(
     }
     counters.successful += 1;
     counters.processed += 1;
+}
+
+fn recursive_response_source_matches(
+    query: &PendingQuery,
+    previous_attempt: Option<&PreviousAttempt>,
+    source_ip: Ipv4Addr,
+    nameservers: &[Ipv4Addr],
+) -> bool {
+    nameservers
+        .get(query.server_index)
+        .is_some_and(|server| *server == source_ip)
+        || previous_attempt.is_some_and(|previous| {
+            nameservers
+                .get(previous.server_index)
+                .is_some_and(|server| *server == source_ip)
+        })
 }
 
 fn recursive_response_resolver_index(
@@ -966,6 +989,7 @@ fn retry_due_queries(
             engine_key_source_port(key),
             engine_key_dns_id(key),
             *next_ip_id,
+            query.query_type,
             same_apex_encoder,
             recursion_desired,
             edns_enabled,
@@ -1673,6 +1697,8 @@ fn ranges_overlap(left_min: u16, left_max: u16, right_min: u16, right_max: u16) 
 #[derive(Debug, Clone)]
 struct PendingQuery {
     domain: String,
+    query_type: QueryType,
+    query_class: u16,
     server_index: usize,
     attempts: usize,
     due: Instant,
@@ -3598,12 +3624,38 @@ enum WireQuestionMatch {
 }
 
 fn wire_question_match(payload: &[u8], qname: &str, qtype: RecordType) -> WireQuestionMatch {
+    wire_question_match_codes(payload, qname, qtype_to_code(qtype), DNS_QCLASS_IN, false)
+}
+
+fn recursive_wire_question_match(
+    payload: &[u8],
+    qname: &str,
+    query_type: QueryType,
+    query_class: u16,
+) -> WireQuestionMatch {
+    wire_question_match_codes(payload, qname, query_type.code(), query_class, true)
+}
+
+fn wire_question_match_codes(
+    payload: &[u8],
+    qname: &str,
+    query_type: u16,
+    query_class: u16,
+    require_echoed_question: bool,
+) -> WireQuestionMatch {
     if payload.len() < 12 {
         return WireQuestionMatch::Undecidable;
     }
     let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
     if qdcount == 0 {
-        return WireQuestionMatch::Match;
+        return if require_echoed_question {
+            WireQuestionMatch::Mismatch
+        } else {
+            WireQuestionMatch::Match
+        };
+    }
+    if require_echoed_question && qdcount != 1 {
+        return WireQuestionMatch::Mismatch;
     }
 
     let mut packet_offset = 12usize;
@@ -3645,8 +3697,9 @@ fn wire_question_match(payload: &[u8], qname: &str, qtype: RecordType) -> WireQu
     let Some(question_tail) = payload.get(packet_offset..packet_offset + 4) else {
         return WireQuestionMatch::Undecidable;
     };
-    let response_qtype = u16::from_be_bytes([question_tail[0], question_tail[1]]);
-    if response_qtype == qtype_to_code(qtype) {
+    let response_query_type = u16::from_be_bytes([question_tail[0], question_tail[1]]);
+    let response_query_class = u16::from_be_bytes([question_tail[2], question_tail[3]]);
+    if response_query_type == query_type && response_query_class == query_class {
         WireQuestionMatch::Match
     } else {
         WireQuestionMatch::Mismatch
@@ -4600,6 +4653,100 @@ mod tests {
     }
 
     #[test]
+    fn recursive_question_match_requires_echoed_aaaa_name_type_and_class() {
+        let mut payload = [0u8; 128];
+        let len = write_query_payload(
+            &mut payload,
+            "host.example.",
+            QueryOptions::without_edns(7, QueryType::Aaaa.code(), true),
+        )
+        .expect("AAAA query payload should encode");
+
+        assert_eq!(
+            recursive_wire_question_match(
+                &payload[..len],
+                "host.example.",
+                QueryType::Aaaa,
+                DNS_QCLASS_IN,
+            ),
+            WireQuestionMatch::Match
+        );
+        assert_eq!(
+            recursive_wire_question_match(
+                &payload[..len],
+                "host.example.",
+                QueryType::A,
+                DNS_QCLASS_IN,
+            ),
+            WireQuestionMatch::Mismatch
+        );
+
+        payload[len - 2..len].copy_from_slice(&3u16.to_be_bytes());
+        assert_eq!(
+            recursive_wire_question_match(
+                &payload[..len],
+                "host.example.",
+                QueryType::Aaaa,
+                DNS_QCLASS_IN,
+            ),
+            WireQuestionMatch::Mismatch
+        );
+        payload[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            recursive_wire_question_match(
+                &payload[..len],
+                "host.example.",
+                QueryType::Aaaa,
+                DNS_QCLASS_IN,
+            ),
+            WireQuestionMatch::Mismatch
+        );
+    }
+
+    #[test]
+    fn recursive_response_source_matches_current_or_immediate_previous_attempt() {
+        let now = Instant::now();
+        let query = PendingQuery {
+            domain: "host.example.".to_owned(),
+            query_type: QueryType::Aaaa,
+            query_class: DNS_QCLASS_IN,
+            server_index: 1,
+            attempts: 1,
+            due: now,
+            sent_at: now,
+            timeout_recorded: false,
+        };
+        let nameservers = [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(9, 9, 9, 9),
+        ];
+        let previous = PreviousAttempt {
+            server_index: 0,
+            sent_at: now,
+        };
+
+        assert!(recursive_response_source_matches(
+            &query,
+            None,
+            nameservers[1],
+            &nameservers,
+        ));
+        assert!(recursive_response_source_matches(
+            &query,
+            Some(&previous),
+            nameservers[0],
+            &nameservers,
+        ));
+        assert!(!recursive_response_source_matches(
+            &query,
+            Some(&previous),
+            nameservers[2],
+            &nameservers,
+        ));
+    }
+
+    #[test]
     fn evented_submit_queues_edns_request_and_drains_completion() {
         let (client, engine_rx) = evented_test_client();
         let servers = test_servers();
@@ -4744,6 +4891,8 @@ mod tests {
         let now = Instant::now();
         PendingQuery {
             domain: "example.com.".to_owned(),
+            query_type: QueryType::A,
+            query_class: DNS_QCLASS_IN,
             server_index,
             attempts,
             due: now,
