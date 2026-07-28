@@ -194,8 +194,18 @@ impl<T: Copy> XdpRing<T> {
     /// with `Release` ordering so the kernel sees the descriptor writes.
     #[inline]
     pub(crate) fn producer_submit(&self, _tok: ReserveToken) {
-        // cached_prod was already advanced in reserve(). The store makes
-        // it visible to the kernel.
+        self.producer_publish();
+    }
+
+    /// Publish every descriptor written since the last publish.
+    ///
+    /// `cached_prod` already covers all reserved ranges, so a single `Release`
+    /// store makes a whole batch of descriptor writes visible to the kernel at
+    /// once. Callers that write several descriptors before kicking can skip the
+    /// per-descriptor [`producer_submit`](Self::producer_submit) and publish the
+    /// batch here instead.
+    #[inline]
+    pub(crate) fn producer_publish(&self) {
         unsafe { &*self.producer }.store(self.cached_prod, Ordering::Release);
     }
 

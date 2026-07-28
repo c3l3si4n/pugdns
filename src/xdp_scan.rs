@@ -44,7 +44,7 @@ use crate::warm_cache::{
 };
 
 const FRAME_SIZE: usize = 2048;
-const XDP_FRAME_COUNT: usize = 2_048;
+const XDP_FRAME_COUNT: usize = 8_192;
 const XDP_FRAME_COUNT_ENV: &str = "PUGDNS_XDP_FRAME_COUNT";
 const RECURSIVE_DEDUPE_ENV: &str = "PUGDNS_RECURSIVE_DEDUPE";
 const RECURSIVE_RD_ENV: &str = "PUGDNS_RECURSIVE_RD";
@@ -4505,7 +4505,7 @@ mod tests {
             env::remove_var(RECURSIVE_FINAL_RETRY_ROUNDS_ENV);
         }
 
-        assert_eq!(xdp_frame_count(), 2048);
+        assert_eq!(xdp_frame_count(), 8192);
         assert!(!recursive_dedupe_enabled());
         assert!(!recursive_rd_enabled());
         assert!(!recursive_edns_enabled());

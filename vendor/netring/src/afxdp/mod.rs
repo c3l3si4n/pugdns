@@ -73,7 +73,11 @@ use crate::error::Error;
 use crate::packet::{OwnedPacket, Timestamp};
 
 #[cfg(feature = "af-xdp")]
-const RX_BATCH_SIZE: u32 = 64;
+/// Descriptors claimed per RX peek, and the cap on frames returned to the fill
+/// ring per batch. Each batch costs a peek, a release, and a fill-ring
+/// reservation regardless of size, so a larger claim amortizes that fixed cost
+/// over more packets when responses arrive in bursts.
+const RX_BATCH_SIZE: u32 = 512;
 
 // ── XdpMode ──────────────────────────────────────────────────────────────
 
@@ -1025,7 +1029,10 @@ impl XdpSocket {
     /// ```
     #[cfg(feature = "af-xdp")]
     pub fn next_batch(&mut self) -> Option<XdpBatch<'_>> {
-        self.recycle_completed();
+        // Completions are reaped from `send` when the free list runs dry, so
+        // this path no longer touches the kernel-shared completion indices. A
+        // receive loop that polls an idle ring would otherwise pay that load on
+        // every pass, which for a busy-waiting caller is most of its passes.
         self.rx
             .consumer_peek(RX_BATCH_SIZE)
             .map(|tok| XdpBatch::new(self, tok))
@@ -1150,11 +1157,19 @@ impl XdpSocket {
             )));
         }
 
-        self.recycle_completed();
-
+        // Frames return to the free list only through the completion ring, so
+        // reaping is deferred until the free list is actually empty. The common
+        // path then leaves the kernel-shared completion indices untouched
+        // instead of loading and releasing them once per packet.
         let addr = match self.umem.alloc_frame() {
             Some(a) => a,
-            None => return Ok(false),
+            None => {
+                self.recycle_completed();
+                match self.umem.alloc_frame() {
+                    Some(a) => a,
+                    None => return Ok(false),
+                }
+            }
         };
 
         // Copy data into UMEM frame.
@@ -1183,8 +1198,10 @@ impl XdpSocket {
                 options: 0,
             },
         );
-        self.tx.producer_submit(tok);
-
+        // The descriptor is left unpublished: `flush`/`flush_nonblocking`
+        // publishes the whole batch with one Release store, so a fill pass of N
+        // packets writes the kernel-shared producer index once instead of N
+        // times. Both flush paths publish before looking at the wakeup flag.
         Ok(true)
     }
 
@@ -1196,6 +1213,7 @@ impl XdpSocket {
     /// through a mutex handoff before issuing the kick syscall.
     #[cfg(feature = "af-xdp")]
     pub fn flush_nonblocking(&self) -> Result<(), Error> {
+        self.tx.producer_publish();
         if self.need_wakeup_enabled && !self.tx.needs_wakeup() {
             return Ok(());
         }
@@ -1213,6 +1231,7 @@ impl XdpSocket {
     /// and RX draining can overlap the generic AF_XDP transmit syscall.
     #[cfg(feature = "af-xdp")]
     pub fn flush(&self) -> Result<(), Error> {
+        self.tx.producer_publish();
         let worker = self
             .tx_kick
             .as_ref()
@@ -1254,11 +1273,13 @@ impl XdpSocket {
     /// Recycle frames from the completion ring back to the UMEM free list.
     #[cfg(feature = "af-xdp")]
     fn recycle_completed(&mut self) {
-        let tok = match self.comp.consumer_peek(64) {
+        const REAP_BATCH: usize = 256;
+
+        let tok = match self.comp.consumer_peek(REAP_BATCH as u32) {
             Some(t) => t,
             None => return,
         };
-        let mut addrs = [0u64; 64];
+        let mut addrs = [0u64; REAP_BATCH];
         for i in 0..tok.n {
             addrs[i as usize] = self.comp.read_at(tok, i);
         }
@@ -1445,7 +1466,9 @@ mod tests {
             drop(batch);
 
             assert_eq!(socket.fill.mock_producer_index(), ((cycle + 1) * 2) as u32);
-            assert_eq!(socket.umem.available(), 7 + cycle);
+            // Receiving no longer drains the completion ring: those frames come
+            // back on demand in `send`, which the send loop below exercises.
+            assert_eq!(socket.umem.available(), 6);
             socket.fill.mock_kernel_consume(2);
         }
 
