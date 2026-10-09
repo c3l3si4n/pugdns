@@ -57,11 +57,13 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::JoinHandleExt;
 #[cfg(feature = "af-xdp")]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 #[cfg(feature = "af-xdp")]
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "af-xdp")]
 use std::thread::{self, JoinHandle};
+#[cfg(feature = "af-xdp")]
+use std::time::Duration;
 
 #[cfg(feature = "af-xdp")]
 use ring::{CompletionRing, FillRing, RxRing, TxRing, TxWakeupObserver};
@@ -274,7 +276,6 @@ impl XdpSocketBuilder {
         self.tx_kick_worker_cpu = Some(cpu_id);
         self
     }
-
 
     /// Load and attach the built-in redirect-all XDP program, then
     /// register this socket on its embedded XSKMAP. Available with
@@ -667,6 +668,10 @@ struct TxKickShared {
     state: Mutex<TxKickState>,
     requested: Condvar,
     completed: Condvar,
+    /// Mirrors `state.pending_generation.is_some()`. Written only while the
+    /// state mutex is held, read lock-free by `request_nonblocking` so a hot
+    /// producer loop does not take the mutex for a kick that is already queued.
+    kick_pending: AtomicBool,
 }
 
 #[cfg(feature = "af-xdp")]
@@ -702,14 +707,33 @@ impl TxKickHandle {
             return Ok(generation);
         }
         let generation = state.next_generation.checked_add(1).ok_or_else(|| {
-            Error::Io(std::io::Error::other(
-                "AF_XDP TX kick generation exhausted",
-            ))
+            Error::Io(std::io::Error::other("AF_XDP TX kick generation exhausted"))
         })?;
         state.next_generation = generation;
         state.pending_generation = Some(generation);
+        self.shared.kick_pending.store(true, Ordering::SeqCst);
         self.shared.requested.notify_one();
         Ok(generation)
+    }
+
+    /// Queue a kick unless one is already queued and not yet started.
+    ///
+    /// A queued kick has not issued its syscall yet, so it will observe every
+    /// descriptor published before this call. The fence orders that
+    /// publication before the flag load; the worker clears the flag and
+    /// fences before its syscall. Failures and shutdown clear the flag, so
+    /// they still surface through the locked path.
+    fn request_nonblocking(&self) -> Result<(), Error> {
+        fence(Ordering::SeqCst);
+        if self.shared.kick_pending.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.request().map(|_| ())
+    }
+
+    fn clear_pending(&self, state: &mut TxKickState) -> Option<u64> {
+        self.shared.kick_pending.store(false, Ordering::SeqCst);
+        state.pending_generation.take()
     }
 
     fn wait(&self, generation: u64) -> Result<(), Error> {
@@ -741,11 +765,8 @@ impl TxKickHandle {
         if let Some(failure) = state.failure {
             return Err(Error::Io(failure.to_io()));
         }
-        Ok(state
-            .pending_generation
-            .or(state.in_flight_generation))
+        Ok(state.pending_generation.or(state.in_flight_generation))
     }
-
 
     fn stop(&self) {
         let mut state = self
@@ -803,12 +824,7 @@ impl TxKickWorker {
         let kick = TxKickHandle::new();
         Self::spawn_with_handle(
             kick,
-            move || {
-                crate::syscall::sendto_kick_eintr_safe(
-                    fd.as_raw_fd(),
-                    libc::MSG_DONTWAIT,
-                )
-            },
+            move || crate::syscall::sendto_kick_eintr_safe(fd.as_raw_fd(), libc::MSG_DONTWAIT),
             move || !need_wakeup_enabled || wakeup.needs_wakeup(),
             tx_kick_worker_cpu,
         )
@@ -843,7 +859,7 @@ impl TxKickWorker {
                                 .wait(state)
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                         }
-                        match state.pending_generation.take() {
+                        match worker_kick.clear_pending(&mut state) {
                             Some(generation) => {
                                 state.in_flight_generation = Some(generation);
                                 generation
@@ -853,6 +869,10 @@ impl TxKickWorker {
                     };
 
                     loop {
+                        // Pairs with the fence in `request_nonblocking`: the
+                        // pending flag was cleared before this kick, so a
+                        // producer that still saw it set published first.
+                        fence(Ordering::SeqCst);
                         let result = perform_kick();
                         let mut state = worker_kick
                             .shared
@@ -862,7 +882,7 @@ impl TxKickWorker {
 
                         if let Err(error) = result {
                             let covered_generation =
-                                state.pending_generation.take().unwrap_or(generation);
+                                worker_kick.clear_pending(&mut state).unwrap_or(generation);
                             state.completed_generation = covered_generation;
                             state.in_flight_generation = None;
                             state
@@ -883,14 +903,14 @@ impl TxKickWorker {
                         // sequenced before the follow-up request. Only a fresh
                         // kernel flag read may cover that later generation.
                         if !needs_wakeup() {
-                            state.pending_generation = None;
+                            let _ = worker_kick.clear_pending(&mut state);
                             state.completed_generation = follow_up_generation;
                             state.in_flight_generation = None;
                             worker_kick.shared.completed.notify_all();
                             break;
                         }
 
-                        state.pending_generation = None;
+                        let _ = worker_kick.clear_pending(&mut state);
                         state.completed_generation = generation;
                         state.in_flight_generation = Some(follow_up_generation);
                         worker_kick.shared.completed.notify_all();
@@ -913,6 +933,10 @@ impl TxKickWorker {
 
     fn request(&self) -> Result<u64, Error> {
         self.kick.request()
+    }
+
+    fn request_nonblocking(&self) -> Result<(), Error> {
+        self.kick.request_nonblocking()
     }
 
     fn wait(&self, generation: u64) -> Result<(), Error> {
@@ -1211,17 +1235,46 @@ impl XdpSocket {
     /// started yet. Descriptor publication in [`send`](Self::send) happens
     /// before this request is made, and the worker observes the request
     /// through a mutex handoff before issuing the kick syscall.
+    ///
+    /// No kick is requested when the kernel has already consumed every TX
+    /// descriptor, or when a queued kick has not started yet (it will cover
+    /// the new descriptors). Calling this on every loop of a busy producer
+    /// therefore costs a few loads unless there is TX work outstanding. In
+    /// copy mode the kernel transmits a bounded batch per kick, so callers
+    /// keep calling this while [`tx_pending`](Self::tx_pending) is non-zero.
     #[cfg(feature = "af-xdp")]
     pub fn flush_nonblocking(&self) -> Result<(), Error> {
         self.tx.producer_publish();
+        if self.tx.producer_outstanding() == 0 {
+            return Ok(());
+        }
         if self.need_wakeup_enabled && !self.tx.needs_wakeup() {
             return Ok(());
         }
         self.tx_kick
             .as_ref()
             .expect("live AF_XDP socket has a TX kick worker")
-            .request()
-            .map(|_| ())
+            .request_nonblocking()
+    }
+
+    /// TX descriptors produced that the kernel has not consumed yet.
+    #[cfg(feature = "af-xdp")]
+    pub fn tx_pending(&self) -> u32 {
+        self.tx.producer_outstanding()
+    }
+
+    /// Whether a [`send`](Self::send) can currently succeed.
+    ///
+    /// Reaps the completion ring when the UMEM free list is empty, then
+    /// reports whether a free frame and a free TX slot are both available.
+    /// Use it to decide when to retry a send that returned `Ok(false)`
+    /// without burning a failed attempt on every loop.
+    #[cfg(feature = "af-xdp")]
+    pub fn tx_ready(&mut self) -> bool {
+        if self.umem.available() == 0 {
+            self.recycle_completed();
+        }
+        self.umem.available() > 0 && self.tx.producer_has_space()
     }
 
     /// Flush pending TX frames and wait for the kick to finish.
@@ -1461,7 +1514,9 @@ mod tests {
                 },
             ]);
 
-            let batch = socket.next_batch().expect("RX descriptors should be visible");
+            let batch = socket
+                .next_batch()
+                .expect("RX descriptors should be visible");
             assert_eq!(batch.len(), 2);
             drop(batch);
 
@@ -1491,7 +1546,10 @@ mod tests {
         let mut descriptors = Vec::with_capacity(RX_BATCH_SIZE as usize);
 
         for expected in 0..RX_BATCH_SIZE {
-            let addr = socket.umem.alloc_frame().expect("RX frame should be available");
+            let addr = socket
+                .umem
+                .alloc_frame()
+                .expect("RX frame should be available");
             socket.umem.data_mut_checked(addr, 1).unwrap()[0] = expected as u8;
             descriptors.push(libc::xdp_desc {
                 addr,
@@ -1600,7 +1658,6 @@ mod tests {
         assert_eq!(configured.tx_kick_worker_cpu, Some(3));
     }
 
-
     #[test]
     fn builder_mode_setter() {
         let b = XdpSocketBuilder::default().mode(XdpMode::Tx);
@@ -1687,11 +1744,7 @@ mod tests {
         let mut allowed = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
         assert_eq!(
             unsafe {
-                libc::sched_getaffinity(
-                    0,
-                    std::mem::size_of::<libc::cpu_set_t>(),
-                    &mut allowed,
-                )
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
             },
             0
         );
@@ -1700,9 +1753,8 @@ mod tests {
             .find(|cpu_id| unsafe { libc::CPU_ISSET(*cpu_id, &allowed) })
             .expect("test process should have an allowed CPU");
         let kick = TxKickHandle::new();
-        let mut worker =
-            TxKickWorker::spawn_with_handle(kick, || Ok(()), || false, Some(cpu_id))
-                .expect("affinity worker should start");
+        let mut worker = TxKickWorker::spawn_with_handle(kick, || Ok(()), || false, Some(cpu_id))
+            .expect("affinity worker should start");
         let mut actual = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
         let result = unsafe {
             libc::pthread_getaffinity_np(
@@ -1766,10 +1818,15 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
 
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            worker_kicks.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }, || false, None)
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                worker_kicks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || false,
+            None,
+        )
         .expect("worker should start");
         kick.wait(first).expect("coalesced kick should finish");
 
@@ -1786,11 +1843,16 @@ mod tests {
         let generation = kick.request().expect("kick should queue");
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            started_tx.send(()).expect("test should observe kick start");
-            release_rx.recv().expect("test should release kick");
-            Ok(())
-        }, || false, None)
+        let worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                started_tx.send(()).expect("test should observe kick start");
+                release_rx.recv().expect("test should release kick");
+                Ok(())
+            },
+            || false,
+            None,
+        )
         .expect("worker should start");
         started_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1841,14 +1903,19 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == 1 {
-                started_tx.send(()).expect("test should observe first kick");
-                release_rx.recv().expect("test should release first kick");
-            }
-            Ok(())
-        }, || false, None)
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    started_tx.send(()).expect("test should observe first kick");
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            || false,
+            None,
+        )
         .expect("worker should start");
 
         started_rx
@@ -1879,16 +1946,21 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-            started_tx
-                .send(call)
-                .expect("test should observe every kick");
-            if call == 1 {
-                release_rx.recv().expect("test should release first kick");
-            }
-            Ok(())
-        }, || true, None)
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                started_tx
+                    .send(call)
+                    .expect("test should observe every kick");
+                if call == 1 {
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            || true,
+            None,
+        )
         .expect("worker should start");
 
         assert_eq!(
@@ -1935,24 +2007,27 @@ mod tests {
         let (release_tx, release_rx) = mpsc::sync_channel(0);
 
         let first = kick.request().expect("published descriptor should queue");
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            let call = worker_syscalls.fetch_add(1, Ordering::Relaxed) + 1;
-            if call == 1 {
-                worker_syscall_seen.store(
-                    worker_published.load(Ordering::Relaxed),
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_syscalls.fetch_add(1, Ordering::Relaxed) + 1;
+                if call == 1 {
+                    worker_syscall_seen
+                        .store(worker_published.load(Ordering::Relaxed), Ordering::Relaxed);
+                    started_tx.send(()).expect("test should observe first kick");
+                    release_rx.recv().expect("test should release first kick");
+                }
+                Ok(())
+            },
+            move || {
+                observer_decision_seen.store(
+                    observer_published.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
-                started_tx.send(()).expect("test should observe first kick");
-                release_rx.recv().expect("test should release first kick");
-            }
-            Ok(())
-        }, move || {
-            observer_decision_seen.store(
-                observer_published.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            false
-        }, None)
+                false
+            },
+            None,
+        )
         .expect("worker should start");
 
         started_rx
@@ -1985,14 +2060,21 @@ mod tests {
         let worker_observations = Arc::clone(&observations);
         let (started_tx, started_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let mut worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            started_tx.send(()).expect("test should observe failed kick");
-            release_rx.recv().expect("test should release failed kick");
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
-        }, move || {
-            worker_observations.fetch_add(1, Ordering::SeqCst);
-            false
-        }, None)
+        let mut worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                started_tx
+                    .send(())
+                    .expect("test should observe failed kick");
+                release_rx.recv().expect("test should release failed kick");
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            },
+            move || {
+                worker_observations.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            None,
+        )
         .expect("worker should start");
 
         started_rx
@@ -2064,14 +2146,19 @@ mod tests {
         let worker_kicks = Arc::clone(&kicks);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let worker = TxKickWorker::spawn_with_handle(kick.clone(), move || {
-            let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
-            started_tx
-                .send(call)
-                .expect("test should observe every kick");
-            release_rx.recv().expect("test should release every kick");
-            Ok(())
-        }, || true, None)
+        let worker = TxKickWorker::spawn_with_handle(
+            kick.clone(),
+            move || {
+                let call = worker_kicks.fetch_add(1, Ordering::SeqCst) + 1;
+                started_tx
+                    .send(call)
+                    .expect("test should observe every kick");
+                release_rx.recv().expect("test should release every kick");
+                Ok(())
+            },
+            || true,
+            None,
+        )
         .expect("worker should start");
 
         assert_eq!(
@@ -2135,4 +2222,98 @@ mod tests {
         assert_eq!(kicks.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn request_nonblocking_does_not_requeue_a_pending_kick() {
+        let kick = TxKickHandle::new();
+        let first = kick.request().expect("first kick should queue");
+        kick.request_nonblocking()
+            .expect("pending kick should cover the new descriptors");
+        let state = kick
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.pending_generation, Some(first));
+        assert_eq!(state.next_generation, first);
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn flush_nonblocking_requests_kick_only_while_tx_descriptors_are_outstanding() {
+        let mut mock = MockXdpSocket::new(8);
+        let socket = mock.socket();
+        let kick = TxKickHandle::new();
+        let worker = TxKickWorker::spawn_with_handle(kick.clone(), || Ok(()), || true, None)
+            .expect("test kick worker should start");
+        if let Some(mut previous) = socket.tx_kick.replace(worker) {
+            previous.shutdown();
+        }
+        let requested = |kick: &TxKickHandle| {
+            kick.shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .next_generation
+        };
+
+        socket
+            .flush_nonblocking()
+            .expect("empty TX ring flush should succeed");
+        assert_eq!(requested(&kick), 0, "nothing produced, nothing to kick");
+
+        assert!(socket.send(&[1u8; 64]).expect("send should not error"));
+        socket
+            .flush_nonblocking()
+            .expect("outstanding TX flush should succeed");
+        assert_eq!(requested(&kick), 1);
+        kick.wait(1).expect("kick should complete");
+
+        socket
+            .flush_nonblocking()
+            .expect("unconsumed descriptor flush should succeed");
+        assert_eq!(
+            requested(&kick),
+            2,
+            "copy mode needs another kick while the kernel has not consumed the descriptor"
+        );
+        kick.wait(2).expect("kick should complete");
+
+        socket.tx.mock_kernel_consume(1);
+        assert_eq!(socket.tx_pending(), 0);
+        socket
+            .flush_nonblocking()
+            .expect("fully consumed TX flush should succeed");
+        assert_eq!(requested(&kick), 2, "consumed ring must not be kicked again");
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_ready_reaps_completions_when_umem_is_exhausted() {
+        let mut mock = MockXdpSocket::new(2);
+        let socket = mock.socket();
+        let first = socket.umem.alloc_frame().unwrap();
+        let second = socket.umem.alloc_frame().unwrap();
+        assert!(!socket.tx_ready(), "no free frame and nothing completed");
+
+        socket.comp.mock_kernel_produce(&[first, second]);
+        assert!(socket.tx_ready());
+        assert_eq!(socket.umem.available(), 2);
+    }
+
+    #[cfg(feature = "af-xdp")]
+    #[test]
+    fn tx_ready_reports_full_tx_ring_until_kernel_consumes() {
+        let mut mock = MockXdpSocket::new(32);
+        let socket = mock.socket();
+        for _ in 0..16 {
+            assert!(socket.send(&[0u8; 64]).expect("send should not error"));
+        }
+        assert!(!socket.send(&[0u8; 64]).expect("full ring should not error"));
+        assert!(!socket.tx_ready());
+
+        socket.tx.mock_kernel_consume(4);
+        assert!(socket.tx_ready());
+        assert!(socket.send(&[0u8; 64]).expect("send should not error"));
+    }
 }

@@ -33,6 +33,7 @@ iterative_zone_rtt: true
 iterative_addr_coalesce: true
 iterative_addr_coalesce_wait: 10ms
 iterative_referral_immediate_servers: 3
+iterative_referral_address_timeout: 5s
 iterative_referral_address_timeout_fallback: true
 iterative_xdp_client_spin: 0s
 warm_cache_enabled: true

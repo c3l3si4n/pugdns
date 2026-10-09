@@ -7,9 +7,14 @@ description = "High-performance AF_XDP DNS scanner"
 license = "MIT"
 default-run = "pugdns"
 
+[[bin]]
+name = "pugdns-offline"
+path = "src/bin/offline_replay.rs"
+
 [dependencies]
 anyhow = "1.0"
 ahash = "0.8"
+base64 = "0.22"
 aya = "0.13"
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -167,7 +168,7 @@ impl AuthorityBudgetConfig {
         budget.deny_zones = config
             .authority_deny_zones
             .iter()
-            .map(|zone| normalize_zone(zone))
+            .map(|zone| normalize_zone(zone).into_owned())
             .collect();
         budget
     }
@@ -334,10 +335,16 @@ impl AuthorityBudgetSet {
                 .or_insert_with(|| RuntimeBudget::new(self.config.prefix, now)),
             now,
         );
+        if !self.zone.contains_key(&*zone) {
+            self.zone.insert(
+                zone.clone().into_owned(),
+                RuntimeBudget::new(self.config.zone, now),
+            );
+        }
         let zone_delay = readiness_delay(
             self.zone
-                .entry(zone.clone())
-                .or_insert_with(|| RuntimeBudget::new(self.config.zone, now)),
+                .get_mut(&*zone)
+                .expect("zone budget was inserted before readiness check"),
             now,
         );
         let delay = max_delay(ip_delay, max_delay(prefix_delay, zone_delay));
@@ -355,7 +362,7 @@ impl AuthorityBudgetSet {
             .expect("prefix budget was inserted before admission")
             .admit(now);
         self.zone
-            .get_mut(&zone)
+            .get_mut(&*zone)
             .expect("zone budget was inserted before admission")
             .admit(now);
         self.metrics.admitted = self.metrics.admitted.saturating_add(1);
@@ -370,7 +377,7 @@ impl AuthorityBudgetSet {
         self.metrics.zone_in_flight_high_water = self
             .metrics
             .zone_in_flight_high_water
-            .max(self.zone.get(&zone).map_or(0, RuntimeBudget::in_flight));
+            .max(self.zone.get(&*zone).map_or(0, RuntimeBudget::in_flight));
         BudgetDecision::Admitted
     }
 
@@ -387,7 +394,7 @@ impl AuthorityBudgetSet {
         if let Some(budget) = self.prefix.get_mut(&prefix24(ip)) {
             budget.release();
         }
-        if let Some(budget) = self.zone.get_mut(&normalize_zone(zone)) {
+        if let Some(budget) = self.zone.get_mut(&*normalize_zone(zone)) {
             budget.release();
         }
     }
@@ -405,7 +412,7 @@ impl AuthorityBudgetSet {
         if let Some(budget) = self.prefix.get_mut(&prefix24(ip)) {
             budget.cancel();
         }
-        if let Some(budget) = self.zone.get_mut(&normalize_zone(zone)) {
+        if let Some(budget) = self.zone.get_mut(&*normalize_zone(zone)) {
             budget.cancel();
         }
     }
@@ -424,11 +431,13 @@ impl AuthorityBudgetSet {
             .deny_ip_ranges
             .iter()
             .any(|range| range.contains(ip))
-            || self
-                .config
-                .deny_zones
-                .iter()
-                .any(|denied| denied == &normalize_zone(zone))
+            || (!self.config.deny_zones.is_empty() && {
+                let zone = normalize_zone(zone);
+                self.config
+                    .deny_zones
+                    .iter()
+                    .any(|denied| denied.as_str() == zone.as_ref())
+            })
     }
 }
 
@@ -526,15 +535,23 @@ fn prefix24(ip: Ipv4Addr) -> u32 {
     u32::from(ip) & cidr_mask(24)
 }
 
-fn normalize_zone(zone: &str) -> String {
+/// Lowercase, trimmed, dot-terminated zone. Borrows `zone` when it is already
+/// in that form, so the per-send budget lookups do not allocate.
+fn normalize_zone(zone: &str) -> Cow<'_, str> {
+    if zone.ends_with('.')
+        && zone.trim() == zone
+        && !zone.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(zone);
+    }
     let mut normalized = zone.trim().to_ascii_lowercase();
     if normalized.is_empty() || normalized == "." {
-        return ".".to_owned();
+        return Cow::Borrowed(".");
     }
     if !normalized.ends_with('.') {
         normalized.push('.');
     }
-    normalized
+    Cow::Owned(normalized)
 }
 
 #[cfg(test)]

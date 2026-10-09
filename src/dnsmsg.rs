@@ -34,10 +34,7 @@ pub enum DnsMessageError {
 ///
 /// Returns `None` for every other response shape so the caller can fall back to
 /// the general Hickory message decoder.
-pub(crate) fn parse_canonical_nxdomain_soa(
-    payload: &[u8],
-    question_end: usize,
-) -> Option<Message> {
+pub(crate) fn parse_canonical_nxdomain_soa(payload: &[u8], question_end: usize) -> Option<Message> {
     if payload.len() < 12 || question_end < 12 {
         return None;
     }
@@ -60,11 +57,7 @@ pub(crate) fn parse_canonical_nxdomain_soa(
         .ok()?;
     let (authorities, edns, signature) =
         Message::read_records(&mut decoder, 1, false, OpCode::Query).ok()?;
-    if !decoder.is_empty()
-        || authorities.len() != 1
-        || edns.is_some()
-        || signature.is_some()
-    {
+    if !decoder.is_empty() || authorities.len() != 1 || edns.is_some() || signature.is_some() {
         return None;
     }
     let authority = &authorities[0];
@@ -124,12 +117,14 @@ impl JsonDnsResult {
         Self {
             name: record.name.clone(),
             rcode: 0,
-            rcode_text: "NOERROR",
+            // Not a response to a queried name: downstream ingest keys on this
+            // marker to take the records without counting the zone as resolved.
+            rcode_text: "DISCOVERED",
             truncated: false,
             answers: Vec::new(),
             authorities: Vec::new(),
             additionals: Vec::new(),
-            records: Vec::new(),
+            records: vec![record.clone()],
             ns_records: vec![record],
         }
     }
@@ -163,19 +158,11 @@ impl JsonDnsResult {
 
     fn from_message_with_name(name: String, message: &Message) -> Self {
         let rcode = response_code_u16(message.metadata.response_code);
-        let (answers, authorities, additionals, records, ns_records) = if message
-            .answers
-            .is_empty()
+        let (answers, authorities, additionals, records, ns_records) = if message.answers.is_empty()
             && message.authorities.is_empty()
             && message.additionals.is_empty()
         {
-            (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             (
                 message.answers.iter().map(record_to_string).collect(),
@@ -507,23 +494,82 @@ pub fn answer_cname_records(message: &Message) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Return the first answer-section CNAME target.
+/// CNAME chain followed from one name through a response's answer section.
+#[derive(Debug)]
+pub(crate) struct AnswerCnameChain {
+    /// CNAME records owned by the start name and each later link, in chain order.
+    pub records: Vec<Record>,
+    /// Normalized name the chain ends at; the start name when no CNAME applies.
+    pub target: String,
+    /// True when the last link points back at a name already on the chain.
+    pub looped: bool,
+}
+
+/// Follow answer-section CNAME records from `normalized_start`, link by link.
+///
+/// Only a CNAME owned by the current chain name extends the chain, so unrelated
+/// answer records never redirect the walk.
 ///
 /// # Arguments
 ///
 /// * `message` - DNS response.
+/// * `normalized_start` - Name the chain starts at, after `normalize_dns_name`.
+/// * `prior` - CNAME records already followed in earlier responses; a link back
+///   to any of their owners is a loop.
 ///
 /// # Returns
 ///
-/// Normalized CNAME target from the first answer CNAME record.
-pub(crate) fn first_answer_cname_target(message: &Message) -> Option<String> {
-    message
-        .answers
-        .iter()
-        .find_map(|record| match &record.data {
-            RData::CNAME(cname) => Some(normalize_dns_name(&cname.to_ascii())),
+/// Records followed in this response, the name the chain ends at, and whether
+/// the chain looped.
+pub(crate) fn follow_answer_cname_chain(
+    message: &Message,
+    normalized_start: &str,
+    prior: &[Record],
+) -> AnswerCnameChain {
+    let mut chain = AnswerCnameChain {
+        records: Vec::new(),
+        target: normalized_start.to_owned(),
+        looped: false,
+    };
+    // Each answer record extends the chain at most once, which bounds the walk.
+    for _ in 0..message.answers.len() {
+        let Some((record, next)) = message.answers.iter().find_map(|record| match &record.data {
+            RData::CNAME(cname) if hickory_name_matches(&record.name, &chain.target) => {
+                Some((record, normalize_dns_name(&cname.to_ascii())))
+            }
             _ => None,
-        })
+        }) else {
+            break;
+        };
+        chain.records.push(record.clone());
+        chain.looped = prior
+            .iter()
+            .chain(chain.records.iter())
+            .any(|seen| hickory_name_matches(&seen.name, &next));
+        chain.target = next;
+        if chain.looped {
+            break;
+        }
+    }
+    chain
+}
+
+/// Put CNAME records followed in earlier responses ahead of a final response's answers.
+///
+/// # Arguments
+///
+/// * `message` - Final DNS response for the last chain target.
+/// * `chain` - CNAME records followed before `message`, in chain order.
+///
+/// # Returns
+///
+/// The response whose answer section starts at the originally queried name.
+pub(crate) fn prepend_cname_chain(mut message: Message, mut chain: Vec<Record>) -> Message {
+    if !chain.is_empty() {
+        chain.append(&mut message.answers);
+        message.answers = chain;
+    }
+    message
 }
 
 /// Return IPv4 A records from the answer section.
@@ -818,21 +864,41 @@ mod tests {
     }
 
     #[test]
-    fn first_answer_cname_target_returns_normalized_target() {
+    fn cname_chain_follows_owned_links_and_ignores_unrelated_cnames() {
+        let cname = |owner: &str, target: &str| {
+            Record::from_rdata(
+                Name::from_ascii(owner).expect("test owner should parse"),
+                60,
+                RData::CNAME(CNAME(
+                    Name::from_ascii(target).expect("test target should parse"),
+                )),
+            )
+        };
         let mut message = Message::new(7, MessageType::Response, OpCode::Query);
-        message.add_answer(Record::from_rdata(
-            Name::from_ascii("alias.example.").expect("test name should parse"),
-            60,
-            RData::CNAME(CNAME(
-                Name::from_ascii("Target.EXAMPLE.").expect("test name should parse"),
-            )),
-        ));
+        message.add_answer(cname("unrelated.example.", "elsewhere.example."));
+        message.add_answer(cname("edge.example.", "Host.CDN.example."));
+        message.add_answer(cname("Alias.example.", "edge.example."));
 
-        assert_eq!(
-            first_answer_cname_target(&message),
-            Some("target.example.".to_owned())
-        );
+        let chain = follow_answer_cname_chain(&message, "alias.example.", &[]);
+
+        assert_eq!(chain.target, "host.cdn.example.");
+        assert!(!chain.looped);
+        let owners = chain
+            .records
+            .iter()
+            .map(|record| normalize_dns_name(&record.name.to_ascii()))
+            .collect::<Vec<_>>();
+        assert_eq!(owners, ["alias.example.", "edge.example."]);
+
+        let mut looping = Message::new(8, MessageType::Response, OpCode::Query);
+        looping.add_answer(cname("b.example.", "a.example."));
+        let prior = [cname("a.example.", "b.example.")];
+        let chain = follow_answer_cname_chain(&looping, "b.example.", &prior);
+        assert!(chain.looped);
+        assert_eq!(chain.target, "a.example.");
+        assert_eq!(chain.records.len(), 1);
     }
+
     #[test]
     fn json_result_preserves_aaaa_record_type_and_address() {
         let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53);
@@ -890,15 +956,12 @@ mod tests {
             );
         }
 
-        let discovered = JsonDnsResult::from_discovered_ns(JsonDnsRecord::ns(
-            "example.com",
-            "ns1.example.com",
-        ));
-        assert_eq!(discovered.rcode_text, "NOERROR");
+        let discovered =
+            JsonDnsResult::from_discovered_ns(JsonDnsRecord::ns("example.com", "ns1.example.com"));
+        assert_eq!(discovered.rcode_text, "DISCOVERED");
         assert_eq!(
-            serde_json::to_value(&discovered).expect("discovered NS should serialize")
-                ["rcode_text"],
-            "NOERROR"
+            serde_json::to_value(&discovered).expect("discovered NS should serialize")["rcode_text"],
+            "DISCOVERED"
         );
     }
 
@@ -973,7 +1036,7 @@ mod tests {
             Name::from_ascii("Zone.Example.").expect("NS owner should parse"),
             60,
             RData::NS(NS(
-                Name::from_ascii("NS1.Example.").expect("NS target should parse"),
+                Name::from_ascii("NS1.Example.").expect("NS target should parse")
             )),
         );
         let authority_a = Record::from_rdata(
@@ -985,14 +1048,14 @@ mod tests {
             Name::from_ascii("zone.example.").expect("duplicate owner should parse"),
             300,
             RData::NS(NS(
-                Name::from_ascii("ns1.example.").expect("duplicate target should parse"),
+                Name::from_ascii("ns1.example.").expect("duplicate target should parse")
             )),
         );
         let distinct_ns = Record::from_rdata(
             Name::from_ascii("ZONE.EXAMPLE.").expect("distinct owner should parse"),
             300,
             RData::NS(NS(
-                Name::from_ascii("NS2.Example.").expect("distinct target should parse"),
+                Name::from_ascii("NS2.Example.").expect("distinct target should parse")
             )),
         );
         let answer_strings = vec![answer_a.to_string(), answer_ns.to_string()];
@@ -1158,17 +1221,16 @@ mod tests {
         let mut trailing = payload.clone();
         trailing.push(0);
         assert!(parse_canonical_nxdomain_soa(&trailing, question_end).is_none());
-        assert!(parse_canonical_nxdomain_soa(&payload[..payload.len() - 1], question_end).is_none());
+        assert!(
+            parse_canonical_nxdomain_soa(&payload[..payload.len() - 1], question_end).is_none()
+        );
 
-        let wrong_type = direct_child_nxdomain_with_authority(RData::A(A(Ipv4Addr::new(
-            192, 0, 2, 1,
-        ))));
+        let wrong_type =
+            direct_child_nxdomain_with_authority(RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
         let wrong_type_question_end = encoder
             .recursive_a_question_end(&wrong_type, "www.google.com.")
             .expect("wrong-type response question should still match");
-        assert!(
-            parse_canonical_nxdomain_soa(&wrong_type, wrong_type_question_end).is_none()
-        );
+        assert!(parse_canonical_nxdomain_soa(&wrong_type, wrong_type_question_end).is_none());
     }
 
     #[cfg(debug_assertions)]
@@ -1178,5 +1240,4 @@ mod tests {
         let message = Message::new(7, MessageType::Response, OpCode::Query);
         let _ = JsonDnsResult::from_normalized_message("Example.COM.", &message);
     }
-
 }

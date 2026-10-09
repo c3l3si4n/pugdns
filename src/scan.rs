@@ -40,6 +40,7 @@ const EVENTED_EMPTY_POLLS_BEFORE_YIELD: usize = 64;
 const EVENTED_EMPTY_POLLS_BEFORE_SLEEP: usize = 1024;
 const EVENTED_IDLE_SLEEP: Duration = Duration::from_micros(50);
 const FUSED_TAIL_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+const FUSED_BLOCKING_FALLBACK_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const FUSED_BUDGET_DELAY_BACKLOG_MULTIPLIER: usize = 8;
 const MAX_EVENTED_INFLIGHT_LIMIT: usize = 65_536;
 const EVENTED_FALLBACK_WORKERS_PER_CPU: usize = 32;
@@ -73,6 +74,9 @@ pub enum ScanError {
     /// Worker thread could not be spawned.
     #[error("spawning worker thread: {0}")]
     WorkerSpawn(String),
+    /// Blocking fallback jobs stopped making progress.
+    #[error("{0} blocking fallback jobs stalled")]
+    BlockingFallbackStalled(usize),
 }
 
 /// Run iterative scanning with the AF_XDP-backed resolver.
@@ -108,6 +112,7 @@ pub fn run_iterative_scan_with_resolver(
     let (job_tx, job_rx) = bounded::<String>(JOB_QUEUE_CAPACITY);
     let worker_count = effective_worker_count(config);
     let visited_capacity = config.iterative_max_depth.saturating_add(16);
+    let query_type = RecordType::from(config.query_type);
 
     let mut handles = Vec::with_capacity(worker_count);
     let mut progress = ProgressReporter::start(
@@ -129,7 +134,7 @@ pub fn run_iterative_scan_with_resolver(
                 for fqdn in job_rx {
                     let result = resolver.resolve_normalized_with_fast_visited(
                         &fqdn,
-                        RecordType::A,
+                        query_type,
                         &mut visited,
                     );
                     match result {
@@ -206,6 +211,7 @@ pub fn run_iterative_scan_with_resolver(
         &counters, &network, 0, 0, 0, 0,
     ));
     resolver.stop_background_address_workers();
+    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
@@ -255,6 +261,7 @@ where
     C: EventedDnsQueryClient + ?Sized,
 {
     resolver.start_background_address_workers();
+    let query_type = RecordType::from(config.query_type);
     let mut queue = VecDeque::with_capacity(total_domains.min(1_000_000));
     let mut seen = fast_hashset_with_capacity(total_domains.min(1_000_000));
     let feed_result = source.for_each(|domain| {
@@ -288,6 +295,7 @@ where
         Arc::clone(&resolver),
         evented_fallback_worker_count(config),
         config.iterative_max_depth.saturating_add(16),
+        query_type,
         fallback_rx,
         fallback_result_tx,
     ) {
@@ -333,12 +341,17 @@ where
             let Some(fqdn) = queue.pop_front() else {
                 break;
             };
+            if let Some(outcome) = resolver.cached_nxdomain(&fqdn, query_type) {
+                record_success(&counters, &mut network, &writer_sender, fqdn, outcome);
+                continue;
+            }
             submit_evented_domain(
                 &resolver,
                 client,
                 &mut scheduler,
                 &mut domains,
                 &counters,
+                query_type,
                 fqdn,
             );
         }
@@ -402,6 +415,7 @@ where
     for handle in fallback_handles {
         handle.join().map_err(|_| ScanError::WorkerPanic)?;
     }
+    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
@@ -454,6 +468,7 @@ where
     C: EventedDnsQueryClient + ?Sized,
 {
     resolver.start_background_address_workers();
+    let query_type = RecordType::from(config.query_type);
     let domains = collect_unique_domains(source, total_domains)?;
     let domains = if fused_suffix_round_robin_enabled() {
         round_robin_by_scheduling_suffix(domains)
@@ -475,6 +490,7 @@ where
         Arc::clone(&resolver),
         evented_fallback_worker_count(config),
         config.iterative_max_depth.saturating_add(16),
+        query_type,
         fallback_rx,
         fallback_result_tx,
     )?;
@@ -521,6 +537,15 @@ where
             last_processed = processed;
             last_processed_at = Instant::now();
         }
+        if fused_blocking_fallbacks_stalled(
+            queue.is_empty(),
+            scheduler.is_empty(),
+            budget_delays.is_empty(),
+            pending_fallbacks,
+            last_processed_at.elapsed(),
+        ) {
+            return Err(ScanError::BlockingFallbackStalled(pending_fallbacks));
+        }
         submit_ready_fused_budget_delays(
             &resolver,
             client,
@@ -529,13 +554,19 @@ where
             &mut authority_budgets,
             &mut budget_delays,
             &mut budget_delay_order,
+            &writer_sender,
             &counters,
+            &mut network,
             window,
         );
         while scheduler.len() < window && budget_delays.len() < max_budget_delays {
             let Some(fqdn) = queue.pop_front() else {
                 break;
             };
+            if let Some(outcome) = resolver.cached_nxdomain(&fqdn, query_type) {
+                record_success(&counters, &mut network, &writer_sender, fqdn, outcome);
+                continue;
+            }
             submit_fused_domain(
                 &resolver,
                 client,
@@ -545,6 +576,7 @@ where
                 &mut budget_delays,
                 &mut budget_delay_order,
                 &counters,
+                query_type,
                 fqdn,
             );
             admitted = admitted.saturating_add(1);
@@ -648,6 +680,7 @@ where
     for handle in fallback_handles {
         handle.join().map_err(|_| ScanError::WorkerPanic)?;
     }
+    write_discovered_ns_records(&resolver, &writer_sender);
     drop(writer_sender);
     let writer_stats = if let Some(writer) = writer {
         writer.finish()?
@@ -1259,7 +1292,9 @@ fn submit_ready_fused_budget_delays<C>(
     authority_budgets: &mut FusedAuthorityBudgets,
     budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
     budget_delay_order: &mut u64,
+    writer_sender: &Option<ResultWriterSender>,
     counters: &AtomicCounters,
+    network: &mut NetworkCounters,
     window: usize,
 ) where
     C: EventedDnsQueryClient + ?Sized,
@@ -1275,6 +1310,12 @@ fn submit_ready_fused_budget_delays<C>(
         let mut delayed = budget_delays
             .pop()
             .expect("budget delay was present after peek");
+        // A sibling's registry probe may have proven this name nonexistent
+        // while it waited for authority budget.
+        if let Some(outcome) = delayed.state.cached_nxdomain(resolver) {
+            record_success(counters, network, writer_sender, delayed.fqdn, outcome);
+            continue;
+        }
         if let Err(source) = delayed.state.refresh_current_request(resolver) {
             handle_fused_submit_error(counters, delayed.origin, &source);
             continue;
@@ -1305,11 +1346,12 @@ fn submit_fused_domain<C>(
     budget_delays: &mut BinaryHeap<FusedBudgetDelay>,
     budget_delay_order: &mut u64,
     counters: &AtomicCounters,
+    query_type: RecordType,
     fqdn: String,
 ) where
     C: EventedDnsQueryClient + ?Sized,
 {
-    let state = match EventedDomainState::start(resolver, &fqdn, RecordType::A) {
+    let state = match EventedDomainState::start(resolver, &fqdn, query_type) {
         Ok(state) => state,
         Err(source) => {
             record_failure(counters, &source);
@@ -1393,12 +1435,26 @@ fn submit_fused_state<C>(
 fn handle_fused_submit_error(
     counters: &AtomicCounters,
     origin: FusedSubmitOrigin,
+
     source: &ResolveError,
 ) {
     match origin {
         FusedSubmitOrigin::Initial => record_failure(counters, source),
         FusedSubmitOrigin::Continuation => record_failure(counters, source),
     }
+}
+fn fused_blocking_fallbacks_stalled(
+    queue_empty: bool,
+    scheduler_empty: bool,
+    budget_delays_empty: bool,
+    pending_fallbacks: usize,
+    stalled_for: Duration,
+) -> bool {
+    queue_empty
+        && scheduler_empty
+        && budget_delays_empty
+        && pending_fallbacks > 0
+        && stalled_for >= FUSED_BLOCKING_FALLBACK_STALL_TIMEOUT
 }
 
 fn wait_for_fused_budget_delay(budget_delays: &BinaryHeap<FusedBudgetDelay>) {
@@ -1414,17 +1470,41 @@ fn wait_for_fused_budget_delay(budget_delays: &BinaryHeap<FusedBudgetDelay>) {
     }
 }
 
+/// Emit every NS record discovered while walking iterative authorities.
+///
+/// The per-domain JSONL result only carries the NS records present in that
+/// domain's final response. Referrals seen at the root, the TLD and any
+/// intermediate zone cut are visible nowhere else, so drain the resolver's
+/// deduplicated set once the scan has finished.
+///
+/// # Arguments
+///
+/// * `resolver` - Resolver whose authority walk collected the records.
+/// * `writer_sender` - Result writer handle, absent when output is disabled.
+fn write_discovered_ns_records(
+    resolver: &IterativeResolver,
+    writer_sender: &Option<ResultWriterSender>,
+) {
+    let Some(writer_sender) = writer_sender else {
+        return;
+    };
+    for record in resolver.discovered_ns_records() {
+        let _ = writer_sender.send_discovered_ns(record);
+    }
+}
+
 fn submit_evented_domain<C>(
     resolver: &IterativeResolver,
     client: &C,
     scheduler: &mut EventedDomainScheduler,
     domains: &mut HashMap<u64, String, ahash::RandomState>,
     counters: &AtomicCounters,
+    query_type: RecordType,
     fqdn: String,
 ) where
     C: EventedDnsQueryClient + ?Sized,
 {
-    let state = match EventedDomainState::start(resolver, &fqdn, RecordType::A) {
+    let state = match EventedDomainState::start(resolver, &fqdn, query_type) {
         Ok(state) => state,
         Err(source) => {
             record_failure(counters, &source);
@@ -1826,7 +1906,24 @@ fn evented_inflight_limit(config: &Config) -> usize {
 }
 
 fn fused_domain_window(config: &Config) -> usize {
-    evented_inflight_limit(config).min(EVENTED_COMPLETION_DRAIN_LIMIT * 2)
+    // The drain-limit ceiling was sized to keep one coordinator loop iteration
+    // short while domain deadlines were a linear scan. Deadlines are now a heap
+    // (O(log n) per submit/expiry), so the window no longer drives per-loop cost;
+    // the ceiling stays the default only until a `PUGDNS_FUSED_WINDOW` A/B shows
+    // a larger window helps. `inflight_limit` still bounds the result.
+    let ceiling = fused_window_ceiling().unwrap_or(EVENTED_COMPLETION_DRAIN_LIMIT * 2);
+    evented_inflight_limit(config).min(ceiling)
+}
+
+fn fused_window_ceiling() -> Option<usize> {
+    parse_fused_window_ceiling(std::env::var("PUGDNS_FUSED_WINDOW").ok().as_deref())
+}
+
+fn parse_fused_window_ceiling(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|parsed| *parsed > 0)
+        .map(|parsed| parsed.min(MAX_EVENTED_INFLIGHT_LIMIT))
 }
 
 fn fused_budget_delay_backlog(window: usize) -> usize {
@@ -2133,6 +2230,7 @@ fn start_blocking_fallback_workers(
     resolver: Arc<IterativeResolver>,
     worker_count: usize,
     visited_capacity: usize,
+    query_type: RecordType,
     receiver: Receiver<BlockingFallbackJob>,
     sender: Sender<BlockingFallbackResult>,
 ) -> Result<Vec<thread::JoinHandle<()>>, ScanError> {
@@ -2147,24 +2245,43 @@ fn start_blocking_fallback_workers(
             .spawn(move || {
                 let mut visited = fast_hashset_with_capacity(visited_capacity);
                 for job in receiver {
-                    let (base_network, result) = match job.work {
-                        BlockingFallbackWork::Restart { base_network } => (
-                            base_network,
-                            resolver.resolve_with_fast_visited(
-                                &job.fqdn,
-                                RecordType::A,
-                                &mut visited,
-                            ),
-                        ),
-                        BlockingFallbackWork::Resume(continuation) => (
-                            NetworkCounters::default(),
-                            resolver
-                                .resolve_evented_blocking_continuation(continuation, &mut visited),
-                        ),
+                    let BlockingFallbackJob { fqdn, work } = job;
+                    let (base_network, result) = match work {
+                        BlockingFallbackWork::Restart { base_network } => {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    resolver.resolve_with_fast_visited(
+                                        &fqdn,
+                                        query_type,
+                                        &mut visited,
+                                    )
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(ResolveError::Transport(
+                                        "blocking fallback worker panicked".to_owned(),
+                                    ))
+                                });
+                            (base_network, result)
+                        }
+                        BlockingFallbackWork::Resume(continuation) => {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    resolver.resolve_evented_blocking_continuation(
+                                        continuation,
+                                        &mut visited,
+                                    )
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(ResolveError::Transport(
+                                        "blocking fallback worker panicked".to_owned(),
+                                    ))
+                                });
+                            (NetworkCounters::default(), result)
+                        }
                     };
                     if sender
                         .send(BlockingFallbackResult {
-                            fqdn: job.fqdn,
+                            fqdn,
                             base_network,
                             result,
                         })
@@ -2239,16 +2356,18 @@ impl AtomicCounters {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::fs;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use hickory_proto::op::{Message, MessageType, OpCode, Query};
-    use hickory_proto::rr::rdata::{A, NS};
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::rdata::{A, CNAME, NS, SOA};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
 
     use super::*;
+    use crate::authority::NameServer;
     use crate::resolver::{
         DnsQueryClient, EventedAuthorityHandle, EventedDnsQueryClient, EventedQueryCompletion,
         ResolveOutcome, ServerBatch,
@@ -2267,6 +2386,84 @@ mod tests {
         ) -> Result<ResolveOutcome, ResolveError> {
             Err(ResolveError::Timeout)
         }
+    }
+
+    #[derive(Debug)]
+    struct PanicClient;
+
+    impl DnsQueryClient for PanicClient {
+        fn query_many(
+            &self,
+            _servers: &[Ipv4Addr],
+            _qname: &str,
+            _qtype: RecordType,
+            _recursion_desired: bool,
+        ) -> Result<ResolveOutcome, ResolveError> {
+            panic!("intentional fallback transport panic")
+        }
+    }
+
+    #[test]
+    fn blocking_fallback_worker_reports_panics_instead_of_leaking_pending_work() {
+        let resolver = Arc::new(IterativeResolver::with_client(
+            &Config::default(),
+            Arc::new(PanicClient),
+        ));
+        let (job_tx, job_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let handles =
+            start_blocking_fallback_workers(resolver, 1, 48, RecordType::PTR, job_rx, result_tx)
+                .expect("fallback worker should start");
+        job_tx
+            .send(BlockingFallbackJob {
+                fqdn: "1.0.0.127.in-addr.arpa.".to_owned(),
+                work: BlockingFallbackWork::Restart {
+                    base_network: NetworkCounters::default(),
+                },
+            })
+            .expect("fallback job should queue");
+
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("panicked fallback should still return a result");
+        assert!(matches!(result.result, Err(ResolveError::Transport(_))));
+
+        drop(job_tx);
+        for handle in handles {
+            handle.join().expect("fallback worker should exit cleanly");
+        }
+    }
+
+    #[test]
+    fn fused_tail_watchdog_only_fires_for_stalled_blocking_fallbacks() {
+        assert!(!fused_blocking_fallbacks_stalled(
+            true,
+            true,
+            true,
+            1,
+            Duration::from_secs(59)
+        ));
+        assert!(!fused_blocking_fallbacks_stalled(
+            false,
+            true,
+            true,
+            1,
+            Duration::from_secs(60)
+        ));
+        assert!(!fused_blocking_fallbacks_stalled(
+            true,
+            true,
+            true,
+            0,
+            Duration::from_secs(60)
+        ));
+        assert!(fused_blocking_fallbacks_stalled(
+            true,
+            true,
+            true,
+            1,
+            Duration::from_secs(60)
+        ));
     }
 
     #[test]
@@ -2385,6 +2582,7 @@ mod tests {
         next_sequence: AtomicU64,
         completions: Mutex<VecDeque<EventedQueryCompletion>>,
         submissions: AtomicU64,
+        query_types: Mutex<Vec<RecordType>>,
     }
 
     impl EventedDnsQueryClient for ImmediateEventedClient {
@@ -2426,6 +2624,10 @@ mod tests {
         ) -> Result<EventedAuthorityHandle, ResolveError> {
             let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
             self.submissions.fetch_add(1, Ordering::Relaxed);
+            self.query_types
+                .lock()
+                .expect("test query-type lock should not be poisoned")
+                .push(qtype);
             self.completions
                 .lock()
                 .expect("test completions lock should not be poisoned")
@@ -2438,6 +2640,13 @@ mod tests {
 
         fn submissions(&self) -> u64 {
             self.submissions.load(Ordering::Relaxed)
+        }
+
+        fn query_types(&self) -> Vec<RecordType> {
+            self.query_types
+                .lock()
+                .expect("test query-type lock should not be poisoned")
+                .clone()
         }
     }
 
@@ -2476,6 +2685,81 @@ mod tests {
         assert_eq!(result.network.tx_bytes, 64);
         assert_eq!(result.network.rx_bytes, 128);
         assert_eq!(result.writer.saved, 2);
+    }
+
+    #[derive(Debug, Default)]
+    struct ImmediateBlockingClient {
+        query_types: Mutex<Vec<RecordType>>,
+    }
+
+    impl DnsQueryClient for ImmediateBlockingClient {
+        fn query_many(
+            &self,
+            _servers: &[Ipv4Addr],
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+        ) -> Result<ResolveOutcome, ResolveError> {
+            self.query_types
+                .lock()
+                .expect("test query-type lock should not be poisoned")
+                .push(qtype);
+            Ok(answer_outcome(qname, qtype))
+        }
+    }
+
+    #[test]
+    fn iterative_engines_use_configured_ptr_type() {
+        let base_config = Config {
+            resolve_mode: "iterative".to_owned(),
+            query_type: crate::config::QueryType::Ptr,
+            output_file: String::new(),
+            iterative_workers: 1,
+            inflight_limit: 1,
+            max_batch_size: 1,
+            ..Config::default()
+        };
+
+        let blocking_client = Arc::new(ImmediateBlockingClient::default());
+        let blocking_resolver = Arc::new(IterativeResolver::with_client(
+            &base_config,
+            blocking_client.clone(),
+        ));
+        let mut legacy_config = base_config.clone();
+        let legacy = run_iterative_scan_with_resolver(
+            &mut legacy_config,
+            DomainSource::inline(vec!["1.0.0.127.in-addr.arpa".to_owned()]),
+            1,
+            blocking_resolver,
+        )
+        .expect("legacy PTR scan should complete");
+        assert_eq!(legacy.counters.successful, 1);
+        assert_eq!(
+            blocking_client
+                .query_types
+                .lock()
+                .expect("test query-type lock should not be poisoned")
+                .as_slice(),
+            [RecordType::PTR]
+        );
+
+        for fused in [false, true] {
+            let mut config = base_config.clone();
+            let resolver = Arc::new(IterativeResolver::with_client(
+                &config,
+                Arc::new(TimeoutClient),
+            ));
+            let client = ImmediateEventedClient::default();
+            let source = DomainSource::inline(vec!["1.0.0.127.in-addr.arpa".to_owned()]);
+            let result = if fused {
+                run_fused_iterative_scan_with_resolver(&mut config, source, 1, resolver, &client)
+            } else {
+                run_evented_iterative_scan_with_resolver(&mut config, source, 1, resolver, &client)
+            }
+            .expect("evented PTR scan should complete");
+            assert_eq!(result.counters.successful, 1);
+            assert_eq!(client.query_types(), vec![RecordType::PTR]);
+        }
     }
 
     #[test]
@@ -2571,6 +2855,139 @@ mod tests {
     }
 
     #[test]
+    fn fused_no_glue_budget_completes_as_terminal_no_answer() {
+        let mut config = Config {
+            resolve_mode: "iterative".to_owned(),
+            output_file: String::new(),
+            iterative_qname_minimize: false,
+            iterative_workers: 1,
+            inflight_limit: 1,
+            max_batch_size: 1,
+            iterative_timeout: Duration::from_millis(50),
+            iterative_auth_timeout: Duration::from_millis(50),
+            iterative_authority_fanout: 0,
+            iterative_referral_address_timeout: Duration::from_millis(5),
+            ..Config::default()
+        };
+        let resolver = Arc::new(IterativeResolver::with_client(
+            &config,
+            Arc::new(DeadlineTimeoutFallbackClient),
+        ));
+        let client = NoGlueReferralEventedClient::default();
+        let source = DomainSource::inline(vec!["www.child.example".to_owned()]);
+
+        let result =
+            run_fused_iterative_scan_with_resolver(&mut config, source, 1, resolver, &client)
+                .expect("bounded no-glue scan should complete");
+
+        assert_eq!(result.counters.processed, 1);
+        assert_eq!(result.counters.successful, 1);
+        assert_eq!(result.counters.failed, 0);
+        assert_eq!(result.iterative.fused_blocking_resumes, 1);
+        assert_eq!(result.iterative.referral_address_timeout_fallbacks, 1);
+    }
+
+    fn discovered_ns_output_path(engine: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pugdns-discovered-ns-{}-{engine}.jsonl",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn every_iterative_engine_writes_referral_ns_records() {
+        // The per-domain result only carries NS records from the final
+        // response. Referral NS seen mid-walk reach the output solely through
+        // the end-of-scan flush, so assert every engine performs it.
+        for engine in ["legacy", "evented", "fused"] {
+            let output_file = discovered_ns_output_path(engine);
+            let _ = fs::remove_file(&output_file);
+            let mut config = Config {
+                resolve_mode: "iterative".to_owned(),
+                output_file: output_file.to_string_lossy().into_owned(),
+                iterative_qname_minimize: false,
+                iterative_workers: 1,
+                inflight_limit: 1,
+                max_batch_size: 1,
+                ..Config::default()
+            };
+            let source = DomainSource::inline(vec!["www.child.example".to_owned()]);
+            let result = match engine {
+                "legacy" => {
+                    let resolver = Arc::new(IterativeResolver::with_client(
+                        &config,
+                        Arc::new(ReferralThenAnswerBlockingClient),
+                    ));
+                    run_iterative_scan_with_resolver(&mut config, source, 1, resolver)
+                }
+                _ => {
+                    let resolver = Arc::new(IterativeResolver::with_client(
+                        &config,
+                        Arc::new(ResumeOnlyFallbackClient),
+                    ));
+                    let client = NoGlueReferralEventedClient::default();
+                    if engine == "fused" {
+                        run_fused_iterative_scan_with_resolver(
+                            &mut config,
+                            source,
+                            1,
+                            resolver,
+                            &client,
+                        )
+                    } else {
+                        run_evented_iterative_scan_with_resolver(
+                            &mut config,
+                            source,
+                            1,
+                            resolver,
+                            &client,
+                        )
+                    }
+                }
+            }
+            .unwrap_or_else(|error| panic!("{engine} scan should complete: {error}"));
+
+            let written = fs::read_to_string(&output_file)
+                .unwrap_or_else(|error| panic!("{engine} output should be readable: {error}"));
+            let _ = fs::remove_file(&output_file);
+
+            assert_eq!(result.counters.successful, 1, "{engine} should resolve");
+            assert_eq!(result.writer.ns_saved, 1, "{engine} should flush one NS");
+            let discovered = written
+                .lines()
+                .filter(|line| line.contains(r#""rcode_text":"DISCOVERED""#))
+                .collect::<Vec<_>>();
+            assert_eq!(discovered.len(), 1, "{engine} wrote: {written}");
+            assert!(
+                discovered[0].contains(r#""name":"child.example.""#)
+                    && discovered[0].contains(r#""data":"ns1.child.example.""#),
+                "{engine} wrote: {}",
+                discovered[0]
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReferralThenAnswerBlockingClient;
+
+    impl DnsQueryClient for ReferralThenAnswerBlockingClient {
+        fn query_many(
+            &self,
+            servers: &[Ipv4Addr],
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+        ) -> Result<ResolveOutcome, ResolveError> {
+            // Referral targets resolve to 192.0.2.1, so a batch aimed there is
+            // the post-referral query and gets the authoritative answer.
+            if qname == "ns1.child.example." || servers == [Ipv4Addr::new(192, 0, 2, 1)] {
+                return Ok(answer_outcome(qname, qtype));
+            }
+            Ok(no_glue_referral_outcome(qname, qtype))
+        }
+    }
+
+    #[test]
     fn fused_expiration_completes_expired_domain() {
         let config = Config {
             resolve_mode: "iterative".to_owned(),
@@ -2608,6 +3025,7 @@ mod tests {
             &mut scheduler,
             &mut domains,
             &counters,
+            RecordType::A,
             "expired.example.".to_owned(),
         );
 
@@ -2662,6 +3080,19 @@ mod tests {
         };
 
         assert_eq!(evented_inflight_limit(&config), 512);
+    }
+
+    #[test]
+    fn fused_window_ceiling_override_is_parsed_and_clamped() {
+        assert_eq!(parse_fused_window_ceiling(None), None);
+        assert_eq!(parse_fused_window_ceiling(Some("")), None);
+        assert_eq!(parse_fused_window_ceiling(Some("nope")), None);
+        assert_eq!(parse_fused_window_ceiling(Some("0")), None);
+        assert_eq!(parse_fused_window_ceiling(Some(" 32768 ")), Some(32_768));
+        assert_eq!(
+            parse_fused_window_ceiling(Some("1000000")),
+            Some(MAX_EVENTED_INFLIGHT_LIMIT)
+        );
     }
 
     #[test]
@@ -2809,7 +3240,9 @@ mod tests {
             let _ = sender.send(submitted);
         });
 
-        assert_eq!(receiver.recv_timeout(Duration::from_millis(100)), Ok(true));
+        // A non-draining admission fails via the 1 s submit timeout (Ok(false));
+        // the wait only has to outlast thread scheduling under CPU load.
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(true));
         assert_eq!(
             client
                 .try_recv_evented()
@@ -2951,6 +3384,33 @@ mod tests {
             {
                 return Ok(answer_outcome(qname, qtype));
             }
+            Err(ResolveError::Timeout)
+        }
+    }
+
+    #[derive(Debug)]
+    struct DeadlineTimeoutFallbackClient;
+
+    impl DnsQueryClient for DeadlineTimeoutFallbackClient {
+        fn query_many(
+            &self,
+            _servers: &[Ipv4Addr],
+            _qname: &str,
+            _qtype: RecordType,
+            _recursion_desired: bool,
+        ) -> Result<ResolveOutcome, ResolveError> {
+            Err(ResolveError::Timeout)
+        }
+
+        fn query_many_with_timeout(
+            &self,
+            _servers: &[Ipv4Addr],
+            _qname: &str,
+            _qtype: RecordType,
+            _recursion_desired: bool,
+            timeout: Duration,
+        ) -> Result<ResolveOutcome, ResolveError> {
+            thread::sleep(timeout);
             Err(ResolveError::Timeout)
         }
     }
@@ -3214,6 +3674,327 @@ mod tests {
             };
             output.push(completion);
             1
+        }
+    }
+
+    /// Authoritative fake that answers every name directly: a CNAME for aliases,
+    /// an A record for everything else.
+    #[derive(Debug, Default)]
+    struct CnameEventedClient {
+        next_sequence: AtomicU64,
+        completions: Mutex<VecDeque<EventedQueryCompletion>>,
+    }
+
+    impl CnameEventedClient {
+        fn cname_target(qname: &str) -> Option<String> {
+            match qname {
+                "www.alias.example." => Some("edge.cdn.example.".to_owned()),
+                "a.loop.example." => Some("b.loop.example.".to_owned()),
+                "b.loop.example." => Some("a.loop.example.".to_owned()),
+                _ => {
+                    let depth = qname
+                        .strip_prefix("hop")?
+                        .strip_suffix(".deep.example.")?
+                        .parse::<usize>()
+                        .ok()?;
+                    Some(format!("hop{}.deep.example.", depth + 1))
+                }
+            }
+        }
+
+        fn submit(
+            &self,
+            qname: &str,
+            qtype: RecordType,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let outcome = match Self::cname_target(qname) {
+                Some(target) => {
+                    let mut outcome = answer_outcome(qname, qtype);
+                    outcome.message.answers = vec![Record::from_rdata(
+                        test_name(qname),
+                        300,
+                        RData::CNAME(CNAME(test_name(&target))),
+                    )];
+                    outcome
+                }
+                None => answer_outcome(qname, qtype),
+            };
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .push_back(EventedQueryCompletion {
+                    sequence,
+                    result: Ok(outcome),
+                });
+            Ok(EventedAuthorityHandle::new(sequence))
+        }
+    }
+
+    impl EventedDnsQueryClient for CnameEventedClient {
+        fn submit_many_normalized_owned_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit(qname, qtype)
+        }
+
+        fn submit_many_normalized_owned_plain_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit(qname, qtype)
+        }
+
+        fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .pop_front()
+        }
+    }
+
+    #[test]
+    fn evented_engines_chase_cname_chains_without_blocking_workers() {
+        for engine in ["evented", "fused"] {
+            let output_file = std::env::temp_dir().join(format!(
+                "pugdns-cname-chase-{}-{engine}.jsonl",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&output_file);
+            let mut config = Config {
+                resolve_mode: "iterative".to_owned(),
+                iterative_cname: "chase".to_owned(),
+                output_file: output_file.to_string_lossy().into_owned(),
+                iterative_qname_minimize: false,
+                iterative_workers: 1,
+                inflight_limit: 3,
+                max_batch_size: 3,
+                ..Config::default()
+            };
+            let source = DomainSource::inline(vec![
+                "www.alias.example".to_owned(),
+                "a.loop.example".to_owned(),
+                "hop0.deep.example".to_owned(),
+            ]);
+            // Any fallback to the blocking resolver would time out here.
+            let resolver = Arc::new(IterativeResolver::with_client(
+                &config,
+                Arc::new(TimeoutClient),
+            ));
+            let client = CnameEventedClient::default();
+            let result = if engine == "fused" {
+                run_fused_iterative_scan_with_resolver(&mut config, source, 3, resolver, &client)
+            } else {
+                run_evented_iterative_scan_with_resolver(&mut config, source, 3, resolver, &client)
+            }
+            .unwrap_or_else(|error| panic!("{engine} scan should complete: {error}"));
+            let written = fs::read_to_string(&output_file)
+                .unwrap_or_else(|error| panic!("{engine} output should be readable: {error}"));
+            let _ = fs::remove_file(&output_file);
+
+            let lines = written
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|error| panic!("{engine} wrote bad JSON {line}: {error}"))
+                })
+                .map(|value| (value["name"].as_str().unwrap_or_default().to_owned(), value))
+                .collect::<HashMap<_, _>>();
+            let records = |name: &str| {
+                lines[name]["records"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{engine} {name} has no records: {written}"))
+                    .iter()
+                    .map(|record| {
+                        (
+                            record["name"].as_str().unwrap_or_default().to_owned(),
+                            record["rtype"].as_str().unwrap_or_default().to_owned(),
+                            record["data"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            // The line keeps the queried name and carries the chain up to the A.
+            assert_eq!(
+                records("www.alias.example."),
+                [
+                    (
+                        "www.alias.example.".to_owned(),
+                        "CNAME".to_owned(),
+                        "edge.cdn.example.".to_owned()
+                    ),
+                    (
+                        "edge.cdn.example.".to_owned(),
+                        "A".to_owned(),
+                        "192.0.2.1".to_owned()
+                    ),
+                ],
+                "{engine}"
+            );
+            // A loop stops once the chain points back at a name it already holds.
+            assert_eq!(records("a.loop.example.").len(), 2, "{engine}");
+            // An endless chain stops at MAX_CNAME_CHAIN links.
+            let deep = records("hop0.deep.example.");
+            assert_eq!(deep.len(), 17, "{engine}");
+            assert!(deep.iter().all(|(_, rtype, _)| rtype == "CNAME"), "{engine}");
+
+            assert_eq!(result.iterative.fused_blocking_resumes, 0, "{engine}");
+            assert_eq!(result.iterative.cname_chases, 1 + 1 + 16, "{engine}");
+            assert_eq!(result.iterative.cname_stops, 2, "{engine}");
+        }
+    }
+
+    /// Registry fake that proves `farm.com.` nonexistent and times out the rest.
+    #[derive(Debug, Default)]
+    struct RegistryNxEventedClient {
+        next_sequence: AtomicU64,
+        submitted: Mutex<Vec<String>>,
+        completions: Mutex<VecDeque<EventedQueryCompletion>>,
+    }
+
+    impl RegistryNxEventedClient {
+        fn submit(
+            &self,
+            qname: &str,
+            qtype: RecordType,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submitted
+                .lock()
+                .expect("test submissions lock should not be poisoned")
+                .push(qname.to_owned());
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let result = if qname == "farm.com." {
+                let mut outcome = answer_outcome(qname, qtype);
+                outcome.message.answers.clear();
+                outcome.message.metadata.response_code = ResponseCode::NXDomain;
+                outcome.message.add_authority(Record::from_rdata(
+                    test_name("com."),
+                    900,
+                    RData::SOA(SOA::new(
+                        test_name("a.gtld-servers.net."),
+                        test_name("nstld.verisign-grs.com."),
+                        1,
+                        1_800,
+                        900,
+                        604_800,
+                        86_400,
+                    )),
+                ));
+                Ok(outcome)
+            } else {
+                Err(ResolveError::Timeout)
+            };
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .push_back(EventedQueryCompletion { sequence, result });
+            Ok(EventedAuthorityHandle::new(sequence))
+        }
+    }
+
+    impl EventedDnsQueryClient for RegistryNxEventedClient {
+        fn submit_many_normalized_owned_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit(qname, qtype)
+        }
+
+        fn submit_many_normalized_owned_plain_with_timeout(
+            &self,
+            _servers: ServerBatch,
+            qname: &str,
+            qtype: RecordType,
+            _recursion_desired: bool,
+            _timeout: Duration,
+        ) -> Result<EventedAuthorityHandle, ResolveError> {
+            self.submit(qname, qtype)
+        }
+
+        fn try_recv_evented(&self) -> Option<EventedQueryCompletion> {
+            self.completions
+                .lock()
+                .expect("test completions lock should not be poisoned")
+                .pop_front()
+        }
+    }
+
+    #[test]
+    fn evented_engines_answer_registry_nxdomain_siblings_from_one_probe() {
+        for engine in ["evented", "fused"] {
+            let output_file = std::env::temp_dir().join(format!(
+                "pugdns-nxdomain-cut-{}-{engine}.jsonl",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&output_file);
+            let mut config = Config {
+                resolve_mode: "iterative".to_owned(),
+                output_file: output_file.to_string_lossy().into_owned(),
+                iterative_qname_minimize: false,
+                iterative_workers: 1,
+                inflight_limit: 1,
+                max_batch_size: 1,
+                ..Config::default()
+            };
+            let names = ["a.farm.com", "b.farm.com", "c.d.farm.com", "farm.com"];
+            let source = DomainSource::inline(names.iter().map(|name| (*name).to_owned()).collect());
+            let resolver = Arc::new(IterativeResolver::with_client(
+                &config,
+                Arc::new(TimeoutClient),
+            ));
+            resolver.insert_test_zone_cut(
+                "com.",
+                vec![NameServer::new("a.gtld-servers.net.", [192, 0, 2, 30])],
+            );
+            let client = RegistryNxEventedClient::default();
+            let result = if engine == "fused" {
+                run_fused_iterative_scan_with_resolver(&mut config, source, 4, resolver, &client)
+            } else {
+                run_evented_iterative_scan_with_resolver(&mut config, source, 4, resolver, &client)
+            }
+            .unwrap_or_else(|error| panic!("{engine} scan should complete: {error}"));
+            let written = fs::read_to_string(&output_file)
+                .unwrap_or_else(|error| panic!("{engine} output should be readable: {error}"));
+            let _ = fs::remove_file(&output_file);
+
+            let rcodes = written
+                .lines()
+                .map(|line| {
+                    let value = serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|error| panic!("{engine} wrote bad JSON {line}: {error}"));
+                    (
+                        value["name"].as_str().unwrap_or_default().to_owned(),
+                        value["rcode"].as_u64().unwrap_or_default(),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            for name in names {
+                assert_eq!(rcodes.get(&format!("{name}.")), Some(&3), "{engine}: {written}");
+            }
+            assert_eq!(
+                *client
+                    .submitted
+                    .lock()
+                    .expect("test submissions lock should not be poisoned"),
+                vec!["farm.com.".to_owned()],
+                "{engine}"
+            );
+            assert_eq!(result.iterative.registry_probe_nxdomains, 1, "{engine}");
+            assert_eq!(result.iterative.nxdomain_cut_hits, 3, "{engine}");
         }
     }
 

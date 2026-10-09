@@ -47,7 +47,6 @@ pub(crate) fn set_ring_size(
     raw_setsockopt(fd, ffi::SOL_XDP, opt, &size, option_name)
 }
 
-
 // ── mmap offsets ─────────────────────────────────────────────────────────
 
 /// Get ring mmap offsets via `getsockopt(XDP_MMAP_OFFSETS)`.

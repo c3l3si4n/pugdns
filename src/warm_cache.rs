@@ -381,6 +381,124 @@ pub struct WarmAuthorityHealth {
     pub expires_at_unix: u64,
 }
 
+/// Default maximum dead zones persisted in the health sidecar.
+pub const DEFAULT_MAX_SIDECAR_ZONES: usize = 65_536;
+/// Default maximum dead authorities persisted in the health sidecar.
+pub const DEFAULT_MAX_SIDECAR_AUTHORITIES: usize = 65_536;
+
+/// Small dead-zone and dead-authority record written at every iterative run exit.
+///
+/// The full warm cache is large and written on a slow interval, so dead-zone
+/// knowledge would otherwise be lost between the short per-batch runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthSidecar {
+    /// Zones whose breaker was open at exit.
+    #[serde(default)]
+    pub zones: Vec<SidecarDeadZone>,
+    /// Zone-scoped authorities with a persistent timeout streak at exit.
+    #[serde(default)]
+    pub authorities: Vec<SidecarDeadAuthority>,
+}
+
+/// Dead zone persisted in the health sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarDeadZone {
+    /// Normalized zone cut name.
+    pub zone: String,
+    /// Record expiry as Unix seconds.
+    pub dead_until_unix: u64,
+}
+
+/// Dead authority persisted in the health sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarDeadAuthority {
+    /// Normalized zone cut name, or "." for a global authority score.
+    pub zone: String,
+    /// Authority IPv4 address.
+    pub ip: Ipv4Addr,
+    /// Consecutive timeout streak at exit.
+    pub consecutive_timeouts: u32,
+    /// Record expiry as Unix seconds.
+    pub dead_until_unix: u64,
+}
+
+impl HealthSidecar {
+    /// Serialize unexpired entries, keeping the longest-lived ones within the limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - Timestamp used for expiration filtering.
+    ///
+    /// # Returns
+    ///
+    /// JSON sidecar content.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization errors from `serde_json`.
+    pub fn to_json(&self, now: SystemTime) -> Result<String, serde_json::Error> {
+        let mut sidecar = self.clone();
+        sidecar.retain_unexpired(unix_seconds(now));
+        sidecar
+            .zones
+            .sort_by(|left, right| right.dead_until_unix.cmp(&left.dead_until_unix));
+        sidecar.zones.truncate(DEFAULT_MAX_SIDECAR_ZONES);
+        sidecar
+            .authorities
+            .sort_by(|left, right| right.dead_until_unix.cmp(&left.dead_until_unix));
+        sidecar.authorities.truncate(DEFAULT_MAX_SIDECAR_AUTHORITIES);
+        serde_json::to_string(&sidecar)
+    }
+
+    /// Parse a sidecar and drop expired entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `json` - Serialized sidecar content.
+    /// * `now` - Timestamp used for expiration filtering.
+    ///
+    /// # Returns
+    ///
+    /// Sidecar with only unexpired entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns parse errors from `serde_json`.
+    pub fn from_json(json: &str, now: SystemTime) -> Result<Self, serde_json::Error> {
+        let mut sidecar = serde_json::from_str::<Self>(json)?;
+        sidecar.retain_unexpired(unix_seconds(now));
+        Ok(sidecar)
+    }
+
+    /// Return the number of persisted zone and authority entries.
+    ///
+    /// # Returns
+    ///
+    /// Zone plus authority entry count.
+    pub fn entry_count(&self) -> usize {
+        self.zones.len().saturating_add(self.authorities.len())
+    }
+
+    fn retain_unexpired(&mut self, now_unix: u64) {
+        self.zones.retain(|entry| entry.dead_until_unix > now_unix);
+        self.authorities
+            .retain(|entry| entry.dead_until_unix > now_unix);
+    }
+}
+
+/// Return the health sidecar path that belongs to a warm-cache file.
+///
+/// # Arguments
+///
+/// * `warm_cache_file` - Warm-cache path.
+///
+/// # Returns
+///
+/// `<warm_cache_file>.health.json`.
+pub fn health_sidecar_path(warm_cache_file: &str) -> String {
+    format!("{warm_cache_file}.health.json")
+}
+
 /// Count of an input suffix selected for warm-cache prewarming.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarmSuffixCount {

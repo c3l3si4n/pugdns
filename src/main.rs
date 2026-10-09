@@ -9,6 +9,7 @@ use pugdns::config::{Config, QueryType, generate_example_config};
 use pugdns::doctor::{render_doctor, run_doctor};
 use pugdns::input::{DomainSource, read_items_from_file};
 use pugdns::report::{build_report, render_summary, write_metrics};
+use pugdns::udp_transport::run_iterative_udp_scan;
 use pugdns::xdp_scan::{run_iterative_xdp_scan, run_recursive_xdp_scan};
 use tracing_subscriber::EnvFilter;
 
@@ -141,6 +142,13 @@ struct Cli {
     )]
     xdp_mode: Option<String>,
     #[arg(
+        long = "transport",
+        value_name = "MODE",
+        help_heading = "Network",
+        help = "Packet transport: xdp (AF_XDP) or udp (kernel sockets, iterative only)"
+    )]
+    transport: Option<String>,
+    #[arg(
         long = "resolve-mode",
         value_name = "MODE",
         help_heading = "Scan",
@@ -151,9 +159,16 @@ struct Cli {
         long = "query-type",
         value_name = "TYPE",
         help_heading = "Scan",
-        help = "DNS query type: A or AAAA"
+        help = "DNS query type: A, AAAA, or PTR"
     )]
     query_type: Option<QueryType>,
+    #[arg(
+        long = "authority-profile",
+        value_name = "PROFILE",
+        help_heading = "Scan",
+        help = "Authority limits: fast-bounded, respectful, or lab"
+    )]
+    authority_profile: Option<String>,
     #[arg(long = "retry-timeout", value_name = "DURATION", value_parser = parse_duration, help_heading = "Scan", help = "Retry timeout, such as 1s or 500ms")]
     retry_timeout: Option<std::time::Duration>,
     #[arg(long = "retries", value_name = "N", hide = true)]
@@ -172,6 +187,38 @@ struct Cli {
         help = "Iterative CNAME handling: stop or chase"
     )]
     iterative_cname: Option<String>,
+    #[arg(
+        long = "iterative-zone-breaker-min-timeouts",
+        value_name = "N",
+        help_heading = "Scan",
+        help = "Unanswered batches before a dead zone's breaker may open; 0 disables"
+    )]
+    iterative_zone_breaker_min_timeouts: Option<u32>,
+    #[arg(
+        long = "iterative-zone-breaker-max-success-ratio",
+        value_name = "RATIO",
+        help_heading = "Scan",
+        help = "Highest answered-batch ratio at which a zone breaker opens"
+    )]
+    iterative_zone_breaker_max_success_ratio: Option<f64>,
+    #[arg(
+        long = "iterative-zone-breaker-probes",
+        value_name = "N",
+        help_heading = "Scan",
+        help = "Probe batches in flight for a zone whose breaker is open"
+    )]
+    iterative_zone_breaker_probes: Option<u32>,
+    #[arg(long = "iterative-zone-escalation-window", value_name = "DURATION", value_parser = parse_duration, help_heading = "Scan", help = "Stop escalating to more servers of a zone unanswered for this long")]
+    iterative_zone_escalation_window: Option<std::time::Duration>,
+    #[arg(
+        long = "iterative-zone-escalation-min-timeouts",
+        value_name = "N",
+        help_heading = "Scan",
+        help = "Unanswered batches since a zone's last answer before escalation stops; 0 disables"
+    )]
+    iterative_zone_escalation_min_timeouts: Option<u32>,
+    #[arg(long = "iterative-dead-zone-ttl", value_name = "DURATION", value_parser = parse_duration, help_heading = "Scan", help = "Lifetime of dead zones in the warm-cache health sidecar")]
+    iterative_dead_zone_ttl: Option<std::time::Duration>,
     #[arg(
         long = "warm-cache-file",
         value_name = "FILE",
@@ -207,6 +254,12 @@ struct Cli {
         help = "Result format: json or names"
     )]
     output_mode: Option<String>,
+    #[arg(
+        long = "answers-only",
+        help_heading = "Output",
+        help = "Write JSON only when the requested type is answered"
+    )]
+    answers_only: bool,
     #[arg(
         long = "metrics-file",
         value_name = "FILE",
@@ -244,7 +297,9 @@ fn run() -> Result<u8> {
     apply_cli(&mut config, &cli)?;
     configure_logging(&config, cli.log_level.as_deref());
 
+    // The UDP transport sends through kernel sockets and never touches the NIC.
     if config.nic.is_empty()
+        && !config.transport.trim().eq_ignore_ascii_case("udp")
         && let Some(interface) = default_interface()?
     {
         config.nic = interface;
@@ -266,6 +321,9 @@ fn run() -> Result<u8> {
 
     let scan = match config.resolve_mode.as_str() {
         "recursive" => run_recursive_xdp_scan(&mut config, source, total_domains)?,
+        "iterative" if config.transport == "udp" => {
+            run_iterative_udp_scan(&mut config, source, total_domains)?
+        }
         "iterative" => run_iterative_xdp_scan(&mut config, source, total_domains)?,
         _ => unreachable!("config validation restricts resolve_mode"),
     };
@@ -318,10 +376,88 @@ fn apply_environment(config: &mut Config) {
     {
         config.iterative_auth_timeout = parsed;
     }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ZONE_BREAKER_MIN_TIMEOUTS")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.iterative_zone_breaker_min_timeouts = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ZONE_BREAKER_MAX_SUCCESS_RATIO")
+        && let Ok(parsed) = value.parse::<f64>()
+    {
+        config.iterative_zone_breaker_max_success_ratio = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ZONE_BREAKER_PROBES")
+        && let Ok(parsed) = value.parse::<u32>()
+        && parsed > 0
+    {
+        config.iterative_zone_breaker_probes = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ZONE_ESCALATION_WINDOW")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_zone_escalation_window = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ZONE_ESCALATION_MIN_TIMEOUTS")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.iterative_zone_escalation_min_timeouts = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_DEAD_ZONE_TTL")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_dead_zone_ttl = parsed;
+    }
+    // Iterative throughput is concurrency/latency bound: the worker count caps how
+    // many domains are in flight at once. Overridable so it can be tuned per host
+    // without a rebuild.
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_WORKERS")
+        && let Ok(parsed) = value.parse::<usize>()
+        && parsed > 0
+    {
+        config.iterative_workers = parsed;
+    }
     if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_FANOUT")
         && let Ok(parsed) = value.parse::<usize>()
     {
         config.iterative_authority_fanout = parsed;
+    }
+    // The evented/fused engines cap in-flight domains at `inflight_limit`. It is
+    // deliberately not a CLI flag, but the deployment needs it tunable because the
+    // fused admission window is derived from it.
+    if let Ok(value) = std::env::var("PUGDNS_INFLIGHT_LIMIT")
+        && let Ok(parsed) = value.parse::<usize>()
+        && parsed > 0
+    {
+        config.inflight_limit = parsed;
+    }
+    // Authority budgets are what actually bound iterative throughput once the
+    // window is large enough: measured runs peg `authority_ip_in_flight_high_water`
+    // at the per-IP cap. Expose the three key spaces so they can be tuned and
+    // A/B-tested without a rebuild. Zero keeps the `authority_profile` default.
+    if let Ok(value) = std::env::var("PUGDNS_AUTHORITY_IP_QPS")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.authority_ip_qps = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_AUTHORITY_IP_BURST")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.authority_ip_burst = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_AUTHORITY_IP_INFLIGHT")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.authority_ip_inflight = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_AUTHORITY_PREFIX_QPS")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.authority_prefix_qps = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_AUTHORITY_PREFIX_INFLIGHT")
+        && let Ok(parsed) = value.parse::<u32>()
+    {
+        config.authority_prefix_inflight = parsed;
     }
     if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_TLD_FANOUT")
         && let Ok(parsed) = value.parse::<usize>()
@@ -337,6 +473,11 @@ fn apply_environment(config: &mut Config) {
         && let Some(parsed) = parse_env_bool(&value)
     {
         config.iterative_addr_coalesce = parsed;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_NXDOMAIN_CUT")
+        && let Some(parsed) = parse_env_bool(&value)
+    {
+        config.iterative_nxdomain_cut = parsed;
     }
     if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ADDR_COALESCE_WAIT")
         && let Ok(parsed) = parse_duration(&value)
@@ -358,9 +499,24 @@ fn apply_environment(config: &mut Config) {
     {
         config.iterative_hedge_delay = parsed;
     }
+    if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_REFERRAL_ADDRESS_TIMEOUT")
+        && let Ok(parsed) = parse_duration(&value)
+    {
+        config.iterative_referral_address_timeout = parsed;
+    }
     if let Ok(value) = std::env::var("PUGDNS_ITERATIVE_ADDRESS_TIMEOUT_FALLBACK") {
         config.iterative_referral_address_timeout_fallback =
             matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on");
+    }
+    if let Ok(value) = std::env::var("PUGDNS_TRANSPORT")
+        && !value.trim().is_empty()
+    {
+        config.transport = value;
+    }
+    if let Ok(value) = std::env::var("PUGDNS_UDP_SOCKETS")
+        && let Ok(parsed) = value.parse::<usize>()
+    {
+        config.udp_sockets = parsed;
     }
 }
 
@@ -384,11 +540,37 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     assign_string(&mut config.dst_mac, &cli.dst_mac);
     assign_string(&mut config.src_ip, &cli.src_ip);
     assign_string(&mut config.xdp_mode, &cli.xdp_mode);
+    assign_string(&mut config.transport, &cli.transport);
     assign_string(&mut config.resolve_mode, &cli.resolve_mode);
     assign_copy(&mut config.query_type, cli.query_type);
+    if cli.authority_profile.is_some() {
+        clear_authority_limit_overrides(config);
+        assign_string(&mut config.authority_profile, &cli.authority_profile);
+    }
     assign_copy(&mut config.retry_timeout, cli.retry_timeout);
     assign_copy(&mut config.retries, cli.max_retries.or(cli.retries));
     assign_string(&mut config.iterative_cname, &cli.iterative_cname);
+    assign_copy(
+        &mut config.iterative_zone_breaker_min_timeouts,
+        cli.iterative_zone_breaker_min_timeouts,
+    );
+    assign_copy(
+        &mut config.iterative_zone_breaker_max_success_ratio,
+        cli.iterative_zone_breaker_max_success_ratio,
+    );
+    assign_copy(
+        &mut config.iterative_zone_breaker_probes,
+        cli.iterative_zone_breaker_probes,
+    );
+    assign_copy(
+        &mut config.iterative_zone_escalation_window,
+        cli.iterative_zone_escalation_window,
+    );
+    assign_copy(
+        &mut config.iterative_zone_escalation_min_timeouts,
+        cli.iterative_zone_escalation_min_timeouts,
+    );
+    assign_copy(&mut config.iterative_dead_zone_ttl, cli.iterative_dead_zone_ttl);
     assign_string(&mut config.warm_cache_file, &cli.warm_cache_file);
     assign_string(&mut config.output_file, &cli.output_file);
     assign_string(&mut config.output_mode, &cli.output_mode);
@@ -397,6 +579,9 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
     assign_string(&mut config.progress, &cli.progress);
     assign_string(&mut config.summary, &cli.summary);
     assign_string(&mut config.color, &cli.color);
+    if cli.answers_only {
+        config.answers_only = true;
+    }
     if cli.verbose {
         config.verbose = true;
     }
@@ -414,6 +599,18 @@ fn apply_cli(config: &mut Config, cli: &Cli) -> Result<()> {
         config.dry_run = true;
     }
     Ok(())
+}
+
+fn clear_authority_limit_overrides(config: &mut Config) {
+    config.authority_ip_qps = 0;
+    config.authority_ip_burst = 0;
+    config.authority_ip_inflight = 0;
+    config.authority_prefix_qps = 0;
+    config.authority_prefix_burst = 0;
+    config.authority_prefix_inflight = 0;
+    config.authority_zone_qps = 0;
+    config.authority_zone_burst = 0;
+    config.authority_zone_inflight = 0;
 }
 
 fn build_source(config: &Config, domains_file: Option<PathBuf>) -> Option<DomainSource> {
@@ -563,13 +760,48 @@ mod tests {
         }
     }
     #[test]
-    fn cli_accepts_aaaa_and_rejects_unsupported_query_types() {
-        let cli = Cli::try_parse_from(["pugdns", "--query-type", "AAAA"])
-            .expect("AAAA query type should parse");
-        assert_eq!(cli.query_type, Some(QueryType::Aaaa));
+    fn cli_accepts_supported_query_types_and_rejects_unknown_types() {
+        for (value, expected) in [
+            ("A", QueryType::A),
+            ("AAAA", QueryType::Aaaa),
+            ("PTR", QueryType::Ptr),
+        ] {
+            let cli = Cli::try_parse_from(["pugdns", "--query-type", value])
+                .expect("supported query type should parse");
+            assert_eq!(cli.query_type, Some(expected));
+        }
 
         let error = Cli::try_parse_from(["pugdns", "--query-type", "MX"])
             .expect_err("unsupported query type should be rejected");
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn explicit_authority_profile_replaces_environment_overrides() {
+        let cli = Cli::try_parse_from([
+            "pugdns",
+            "--authority-profile",
+            "respectful",
+            "--answers-only",
+        ])
+        .expect("worker-facing flags should parse");
+        let mut config = Config::default();
+
+        apply_cli(&mut config, &cli).expect("CLI should apply");
+        config
+            .validate()
+            .expect("respectful config should validate");
+
+        assert_eq!(config.authority_profile, "respectful");
+        assert_eq!(config.authority_ip_qps, 50);
+        assert_eq!(config.authority_ip_burst, 100);
+        assert_eq!(config.authority_ip_inflight, 32);
+        assert_eq!(config.authority_prefix_qps, 200);
+        assert_eq!(config.authority_prefix_burst, 400);
+        assert_eq!(config.authority_prefix_inflight, 128);
+        assert_eq!(config.authority_zone_qps, 100);
+        assert_eq!(config.authority_zone_burst, 200);
+        assert_eq!(config.authority_zone_inflight, 64);
+        assert!(config.answers_only);
     }
 }

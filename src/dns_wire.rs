@@ -279,6 +279,12 @@ impl SameApexQueryEncoder {
 
     /// Match the DNS question for the hot recursive A/IN shape.
     ///
+    /// A reply matches only when it echoes exactly one question with the queried
+    /// name, type A and class IN. Replies without a question section (RRL slips,
+    /// FORMERR-style replies) or with several questions are mismatches: they
+    /// cannot prove which query they answer, so a stale reply that reuses a live
+    /// `(port, id)` key is never attributed to the wrong name.
+    ///
     /// Returns `None` when `fqdn` is not a direct child of this suffix, or when
     /// the packet is too malformed for this specialized matcher to decide.
     pub fn recursive_a_question_matches(&self, payload: &[u8], fqdn: &str) -> Option<bool> {
@@ -287,8 +293,8 @@ impl SameApexQueryEncoder {
             return None;
         }
         let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
-        if qdcount == 0 {
-            return Some(true);
+        if qdcount != 1 {
+            return Some(false);
         }
         let mut offset = DNS_HEADER_LEN;
         let label_len = *payload.get(offset)?;
@@ -315,13 +321,12 @@ impl SameApexQueryEncoder {
 
     /// Return the byte offset immediately after a matching recursive A/IN question.
     ///
-    /// Unlike [`Self::recursive_a_question_matches`], this requires exactly one
-    /// question because callers use the returned offset to decode response records.
+    /// Callers use the returned offset to decode response records, so this
+    /// applies the same exactly-one-question rule as
+    /// [`Self::recursive_a_question_matches`].
     pub fn recursive_a_question_end(&self, payload: &[u8], fqdn: &str) -> Option<usize> {
         let label = self.direct_child_label(fqdn).ok().flatten()?;
-        if payload.len() < DNS_HEADER_LEN
-            || u16::from_be_bytes([payload[4], payload[5]]) != 1
-        {
+        if payload.len() < DNS_HEADER_LEN || u16::from_be_bytes([payload[4], payload[5]]) != 1 {
             return None;
         }
         let mut offset = DNS_HEADER_LEN;
@@ -652,8 +657,7 @@ mod tests {
             None
         );
 
-        let qtype_offset =
-            DNS_HEADER_LEN + 1 + "www".len() + encoder.suffix_wire.len();
+        let qtype_offset = DNS_HEADER_LEN + 1 + "www".len() + encoder.suffix_wire.len();
         assert_eq!(
             encoder.recursive_a_question_end(&payload[..len], "www.celes.in."),
             Some(qtype_offset + 4)
@@ -674,19 +678,32 @@ mod tests {
         );
 
         let mut wrong_qclass = payload;
-        wrong_qclass[qtype_offset + 2..qtype_offset + 4]
-            .copy_from_slice(&3u16.to_be_bytes());
+        wrong_qclass[qtype_offset + 2..qtype_offset + 4].copy_from_slice(&3u16.to_be_bytes());
         assert_eq!(
             encoder.recursive_a_question_matches(&wrong_qclass[..len], "www.celes.in."),
             Some(false)
         );
         assert_eq!(
-            encoder.recursive_a_question_matches(
-                &payload[..qtype_offset + 3],
-                "www.celes.in."
-            ),
+            encoder.recursive_a_question_matches(&payload[..qtype_offset + 3], "www.celes.in."),
             None
         );
+
+        // RRL slips and other question-less replies cannot prove which query
+        // they answer; neither can a reply carrying extra questions.
+        for qdcount in [0u16, 2] {
+            let mut questionless = payload;
+            questionless[4..6].copy_from_slice(&qdcount.to_be_bytes());
+            assert_eq!(
+                encoder.recursive_a_question_matches(&questionless[..len], "www.celes.in."),
+                Some(false),
+                "qdcount {qdcount} must not match"
+            );
+            assert_eq!(
+                encoder.recursive_a_question_matches(&questionless[..DNS_HEADER_LEN], "www.celes.in."),
+                Some(false),
+                "header-only reply with qdcount {qdcount} must not match"
+            );
+        }
 
         let mut compressed = payload;
         compressed[DNS_HEADER_LEN] = 0xc0;

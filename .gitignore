@@ -14,9 +14,26 @@ metrics*.json
 *.pprof
 target/
 
-# Local benchmarking / autoresearch harness (not part of the tool)
+# Local credentials, configuration, and experiment state
+.env
+.env.*
+!.env.example
+/bench/secrets.env
+/config.yaml
+/config.local.yaml
 .claude/
-autoresearch*
-*bench*
-benchmarks/
-src/bin/
+.pi/
+/autoresearch/
+
+# Keep benchmark harness source; exclude only generated inputs, results, and binaries.
+/bench/baseline
+/bench/champion
+/bench/results/
+/bench/out/
+/bench/inputs/
+/bench/configs/
+/bench/labels_*.txt
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/target-docker/

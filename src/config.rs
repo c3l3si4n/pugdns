@@ -4,13 +4,14 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use hickory_proto::rr::RecordType;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::authority_budget::Ipv4Cidr;
 use crate::warm_cache::default_warm_cache_file;
 
-/// DNS record type requested by the recursive scanner.
+/// DNS record type requested by the scanner.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueryType {
     /// IPv4 address record.
@@ -20,6 +21,9 @@ pub enum QueryType {
     /// IPv6 address record.
     #[serde(rename = "AAAA")]
     Aaaa,
+    /// Reverse-DNS pointer record.
+    #[serde(rename = "PTR")]
+    Ptr,
 }
 
 impl QueryType {
@@ -28,6 +32,17 @@ impl QueryType {
         match self {
             Self::A => 1,
             Self::Aaaa => 28,
+            Self::Ptr => 12,
+        }
+    }
+}
+
+impl From<QueryType> for RecordType {
+    fn from(value: QueryType) -> Self {
+        match value {
+            QueryType::A => Self::A,
+            QueryType::Aaaa => Self::AAAA,
+            QueryType::Ptr => Self::PTR,
         }
     }
 }
@@ -39,7 +54,8 @@ impl FromStr for QueryType {
         match value {
             "A" => Ok(Self::A),
             "AAAA" => Ok(Self::Aaaa),
-            _ => Err("query type must be A or AAAA"),
+            "PTR" => Ok(Self::Ptr),
+            _ => Err("query type must be A, AAAA, or PTR"),
         }
     }
 }
@@ -66,11 +82,15 @@ pub struct Config {
     pub nameservers: Vec<String>,
     /// XDP attach mode: auto, driver, or generic.
     pub xdp_mode: String,
+    /// Packet transport: `xdp` (AF_XDP) or `udp` (kernel UDP sockets, iterative only).
+    pub transport: String,
+    /// Kernel UDP sockets opened by the `udp` transport.
+    pub udp_sockets: usize,
     /// Single domain input.
     pub domain: String,
     /// Resolution mode: recursive or iterative.
     pub resolve_mode: String,
-    /// DNS record type requested in recursive mode.
+    /// DNS record type requested by the scanner.
     pub query_type: QueryType,
     /// Recursive retry timeout.
     #[serde(with = "humantime_serde")]
@@ -98,6 +118,9 @@ pub struct Config {
     pub iterative_max_depth: usize,
     /// Retained for configuration compatibility; effective runtime always disables QNAME minimization.
     pub iterative_qname_minimize: bool,
+    /// Ask registries for the registrable domain of deeper names and answer
+    /// every name below a registry NXDOMAIN without querying (RFC 8020).
+    pub iterative_nxdomain_cut: bool,
     /// Iterative CNAME behavior: stop or chase.
     pub iterative_cname: String,
     /// Maximum authorities queried per zone cut. Zero means all.
@@ -108,6 +131,23 @@ pub struct Config {
     pub iterative_auth_authority_fanout: usize,
     /// Consecutive authority batch timeouts before a server enters cooldown.
     pub iterative_authority_cooldown_timeouts: u32,
+    /// Unanswered batches (timeouts, SERVFAIL, REFUSED) before a zone breaker may open.
+    /// Zero disables zone breakers.
+    pub iterative_zone_breaker_min_timeouts: u32,
+    /// Highest answered-batch ratio at which a zone breaker opens.
+    pub iterative_zone_breaker_max_success_ratio: f64,
+    /// Probe batches allowed in flight for a zone whose breaker is open.
+    pub iterative_zone_breaker_probes: u32,
+    /// A zone that has not answered for this long stops escalating timed-out
+    /// names to its remaining servers.
+    #[serde(with = "humantime_serde")]
+    pub iterative_zone_escalation_window: Duration,
+    /// Unanswered batches since the zone's last answer before escalation stops.
+    /// Zero disables the quiet-zone escalation rule.
+    pub iterative_zone_escalation_min_timeouts: u32,
+    /// Lifetime of dead zones and authorities persisted in the health sidecar.
+    #[serde(with = "humantime_serde")]
+    pub iterative_dead_zone_ttl: Duration,
     /// Delay between authority hedge sends.
     #[serde(with = "humantime_serde")]
     pub iterative_hedge_delay: Duration,
@@ -124,7 +164,10 @@ pub struct Config {
     pub iterative_addr_coalesce_wait: Duration,
     /// Immediate no-glue server threshold for delegated zones.
     pub iterative_referral_immediate_servers: usize,
-    /// Return the parent referral when no-glue address resolution times out.
+    /// Total wall-clock budget for resolving one referral's no-glue nameserver addresses.
+    #[serde(with = "humantime_serde")]
+    pub iterative_referral_address_timeout: Duration,
+    /// Return the parent referral when the no-glue address budget expires.
     pub iterative_referral_address_timeout_fallback: bool,
     /// Active AF_XDP client wait before blocking on the response channel.
     #[serde(with = "humantime_serde")]
@@ -226,6 +269,8 @@ pub struct Config {
     pub output_file: String,
     /// Output mode: json or names.
     pub output_mode: String,
+    /// Emit JSON results only when the requested record type is answered.
+    pub answers_only: bool,
     /// Optional metrics JSON file.
     pub metrics_file: String,
     /// DNS response codes to skip in output.
@@ -267,6 +312,8 @@ impl Default for Config {
                 "1.0.0.1".to_owned(),
             ],
             xdp_mode: "generic".to_owned(),
+            transport: "xdp".to_owned(),
+            udp_sockets: crate::udp_transport::DEFAULT_UDP_SOCKETS,
             domain: String::new(),
             resolve_mode: "recursive".to_owned(),
             query_type: QueryType::A,
@@ -281,11 +328,18 @@ impl Default for Config {
             iterative_cut_coalesce_wait: Duration::ZERO,
             iterative_max_depth: 32,
             iterative_qname_minimize: false,
+            iterative_nxdomain_cut: true,
             iterative_cname: "stop".to_owned(),
             iterative_authority_fanout: 6,
             iterative_tld_authority_fanout: 0,
             iterative_auth_authority_fanout: 5,
             iterative_authority_cooldown_timeouts: 3,
+            iterative_zone_breaker_min_timeouts: 64,
+            iterative_zone_breaker_max_success_ratio: 0.02,
+            iterative_zone_breaker_probes: 16,
+            iterative_zone_escalation_window: Duration::from_secs(5),
+            iterative_zone_escalation_min_timeouts: 32,
+            iterative_dead_zone_ttl: Duration::from_secs(600),
             iterative_hedge_delay: Duration::from_millis(20),
             iterative_hedge_initial_servers: 1,
             iterative_unknown_authority_score: 5.0,
@@ -293,6 +347,7 @@ impl Default for Config {
             iterative_addr_coalesce: false,
             iterative_addr_coalesce_wait: Duration::from_millis(10),
             iterative_referral_immediate_servers: 1,
+            iterative_referral_address_timeout: Duration::from_secs(5),
             iterative_referral_address_timeout_fallback: true,
             iterative_xdp_client_spin: Duration::ZERO,
             warm_cache_enabled: true,
@@ -341,6 +396,7 @@ impl Default for Config {
             adaptive_retry_rtt_scale: 1.75,
             output_file: "results.jsonl".to_owned(),
             output_mode: "json".to_owned(),
+            answers_only: false,
             metrics_file: String::new(),
             skip_codes: Vec::new(),
             verbose: false,
@@ -417,37 +473,38 @@ impl Config {
             source,
         })?;
 
-        let (mut config, inflight_limit_is_explicit): (Self, bool) =
-            match lower_extension(path).as_deref() {
-                Some("json") => {
-                    let config =
-                        serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+        let (mut config, inflight_limit_is_explicit): (Self, bool) = match lower_extension(path)
+            .as_deref()
+        {
+            Some("json") => {
+                let config =
+                    serde_json::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+                        path: path_text,
+                        message: source.to_string(),
+                    })?;
+                (config, json_has_inflight_limit(&bytes))
+            }
+            Some("yaml" | "yml") => {
+                let config =
+                    serde_yaml::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
+                        path: path_text,
+                        message: source.to_string(),
+                    })?;
+                (config, yaml_has_inflight_limit(&bytes))
+            }
+            _ => match serde_yaml::from_slice(&bytes) {
+                Ok(config) => (config, yaml_has_inflight_limit(&bytes)),
+                Err(_) => {
+                    let config = serde_json::from_slice(&bytes).map_err(|source| {
+                        ConfigError::ParseFile {
                             path: path_text,
                             message: source.to_string(),
-                        })?;
+                        }
+                    })?;
                     (config, json_has_inflight_limit(&bytes))
                 }
-                Some("yaml" | "yml") => {
-                    let config =
-                        serde_yaml::from_slice(&bytes).map_err(|source| ConfigError::ParseFile {
-                            path: path_text,
-                            message: source.to_string(),
-                        })?;
-                    (config, yaml_has_inflight_limit(&bytes))
-                }
-                _ => match serde_yaml::from_slice(&bytes) {
-                    Ok(config) => (config, yaml_has_inflight_limit(&bytes)),
-                    Err(_) => {
-                        let config = serde_json::from_slice(&bytes).map_err(|source| {
-                            ConfigError::ParseFile {
-                                path: path_text,
-                                message: source.to_string(),
-                            }
-                        })?;
-                        (config, json_has_inflight_limit(&bytes))
-                    }
-                },
-            };
+            },
+        };
         config.inflight_limit_is_explicit = inflight_limit_is_explicit;
         Ok(config)
     }
@@ -498,7 +555,7 @@ impl Config {
             "recursive" | "iterative" => {}
             _ => return invalid("resolve mode must be recursive or iterative"),
         }
-        if self.resolve_mode == "iterative" && self.query_type != QueryType::A {
+        if self.resolve_mode == "iterative" && self.query_type == QueryType::Aaaa {
             return invalid("AAAA query type requires recursive resolve mode");
         }
 
@@ -509,6 +566,20 @@ impl Config {
         match self.xdp_mode.as_str() {
             "auto" | "driver" | "generic" => {}
             _ => return invalid("xdp mode must be auto, driver, or generic"),
+        }
+
+        self.transport = self.transport.trim().to_ascii_lowercase();
+        if self.transport.is_empty() {
+            self.transport = "xdp".to_owned();
+        }
+        match self.transport.as_str() {
+            "xdp" => {}
+            "udp" if self.resolve_mode == "iterative" => {}
+            "udp" => return invalid("udp transport requires iterative resolve mode"),
+            _ => return invalid("transport must be xdp or udp"),
+        }
+        if self.udp_sockets == 0 || self.udp_sockets > crate::udp_transport::MAX_UDP_SOCKETS {
+            return invalid("udp sockets must be between 1 and 64");
         }
 
         if self.max_batch_size == 0 {
@@ -627,8 +698,20 @@ impl Config {
         if self.iterative_authority_cooldown_timeouts == 0 {
             self.iterative_authority_cooldown_timeouts = 3;
         }
+        if self.iterative_zone_breaker_probes == 0 {
+            self.iterative_zone_breaker_probes = 16;
+        }
+        if !(0.0..=1.0).contains(&self.iterative_zone_breaker_max_success_ratio) {
+            return invalid("iterative zone breaker max success ratio must be between 0 and 1");
+        }
+        if self.iterative_dead_zone_ttl == Duration::ZERO {
+            self.iterative_dead_zone_ttl = Duration::from_secs(600);
+        }
         if self.iterative_cut_coalesce_wait > self.iterative_timeout {
             self.iterative_cut_coalesce_wait = self.iterative_timeout;
+        }
+        if self.iterative_referral_address_timeout == Duration::ZERO {
+            self.iterative_referral_address_timeout = Duration::from_secs(5);
         }
         if self.iterative_hedge_initial_servers == 0 {
             self.iterative_hedge_initial_servers = 1;
@@ -653,6 +736,9 @@ impl Config {
         match self.output_mode.as_str() {
             "json" | "names" => {}
             _ => return invalid("output mode must be either json or names"),
+        }
+        if self.answers_only && self.output_mode != "json" {
+            return invalid("answers-only requires JSON output mode");
         }
         if self.progress.is_empty() {
             self.progress = "auto".to_owned();
@@ -867,10 +953,7 @@ mod tests {
     }
 
     fn load_config_formats(contents: &str) -> [Config; 2] {
-        [
-            load_config(contents, "yaml"),
-            load_config(contents, "json"),
-        ]
+        [load_config(contents, "yaml"), load_config(contents, "json")]
     }
 
     #[test]
@@ -1046,6 +1129,35 @@ mod tests {
     }
 
     #[test]
+    fn validates_transport_requires_iterative_for_udp() {
+        let mut config = Config {
+            transport: " UDP ".to_owned(),
+            resolve_mode: "iterative".to_owned(),
+            ..Config::default()
+        };
+        config.validate().expect("udp iterative should validate");
+        assert_eq!(config.transport, "udp");
+
+        for (transport, resolve_mode, udp_sockets) in [
+            ("udp", "recursive", 8),
+            ("raw", "iterative", 8),
+            ("udp", "iterative", 0),
+            ("udp", "iterative", 65),
+        ] {
+            let mut invalid = Config {
+                transport: transport.to_owned(),
+                resolve_mode: resolve_mode.to_owned(),
+                udp_sockets,
+                ..Config::default()
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "{transport}/{resolve_mode}/{udp_sockets} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn validates_authority_cidr_blacklist() {
         let mut config = Config {
             authority_deny_ips: vec![
@@ -1069,10 +1181,41 @@ mod tests {
         assert!(invalid.validate().is_err());
     }
     #[test]
-    fn query_type_parser_accepts_only_supported_dns_types() {
+    fn query_type_parser_accepts_supported_dns_types() {
         assert_eq!("A".parse::<QueryType>(), Ok(QueryType::A));
         assert_eq!("AAAA".parse::<QueryType>(), Ok(QueryType::Aaaa));
-        assert!("aaaa".parse::<QueryType>().is_err());
+        assert_eq!("PTR".parse::<QueryType>(), Ok(QueryType::Ptr));
+        assert_eq!(QueryType::Ptr.code(), 12);
+        assert_eq!(RecordType::from(QueryType::Ptr), RecordType::PTR);
+        assert!("ptr".parse::<QueryType>().is_err());
         assert!("MX".parse::<QueryType>().is_err());
+    }
+
+    #[test]
+    fn iterative_accepts_ptr_and_rejects_aaaa() {
+        let mut ptr = Config {
+            resolve_mode: "iterative".to_owned(),
+            query_type: QueryType::Ptr,
+            ..Config::default()
+        };
+        ptr.validate().expect("iterative PTR should validate");
+
+        let mut aaaa = Config {
+            resolve_mode: "iterative".to_owned(),
+            query_type: QueryType::Aaaa,
+            ..Config::default()
+        };
+        assert!(aaaa.validate().is_err());
+    }
+
+    #[test]
+    fn answers_only_requires_json_output() {
+        let mut config = Config {
+            output_mode: "names".to_owned(),
+            answers_only: true,
+            ..Config::default()
+        };
+
+        assert!(config.validate().is_err());
     }
 }

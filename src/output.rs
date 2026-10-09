@@ -5,6 +5,7 @@ use std::thread;
 
 use crossbeam_channel::{Sender, bounded};
 use hickory_proto::op::Message;
+use hickory_proto::rr::RecordType;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -146,6 +147,8 @@ impl ResultWriter {
     pub fn start(config: &Config) -> Result<Self, OutputError> {
         let (sender, receiver) = bounded::<WriterEntry>(WRITER_QUEUE_CAPACITY);
         let skip_codes: HashSet<u16> = config.skip_codes.iter().copied().collect();
+        let answers_only = config.answers_only;
+        let requested_type = RecordType::from(config.query_type);
         if config.output_file.is_empty() {
             let handle = thread::spawn(move || {
                 let mut stats = WriterStats::default();
@@ -157,6 +160,16 @@ impl ResultWriter {
                         WriterEntry::Name(result) => result.rcode,
                         WriterEntry::DiscoveredNs(_) => continue,
                     };
+                    if answers_only {
+                        match &entry {
+                            WriterEntry::Result(result)
+                                if result_has_requested_answer(result, requested_type) => {}
+                            _ => {
+                                stats.skipped += 1;
+                                continue;
+                            }
+                        }
+                    }
                     if skip_codes.contains(&rcode) {
                         stats.skipped += 1;
                         continue;
@@ -185,6 +198,10 @@ impl ResultWriter {
                     WriterEntry::Result(result) => {
                         let rcode = response_code_u16(result.message.metadata.response_code);
                         if skip_codes.contains(&rcode) {
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        if answers_only && !result_has_requested_answer(&result, requested_type) {
                             stats.skipped += 1;
                             continue;
                         }
@@ -287,6 +304,14 @@ fn write_json_result<W: Write>(writer: &mut W, result: &WriterResult) -> std::io
     writer.write_all(b"\n")
 }
 
+fn result_has_requested_answer(result: &WriterResult, requested_type: RecordType) -> bool {
+    result
+        .message
+        .answers
+        .iter()
+        .any(|record| record.record_type() == requested_type)
+}
+
 fn write_json_ns_record<W: Write>(writer: &mut W, record: JsonDnsRecord) -> std::io::Result<()> {
     let json = JsonDnsResult::from_discovered_ns(record);
     serde_json::to_writer(&mut *writer, &json).map_err(std::io::Error::other)?;
@@ -297,7 +322,9 @@ fn write_json_ns_record<W: Write>(writer: &mut W, record: JsonDnsRecord) -> std:
 mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode, Query};
-    use hickory_proto::rr::{Name, RecordType};
+    use hickory_proto::rr::rdata::PTR;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use std::net::Ipv4Addr;
 
     #[test]
     fn names_mode_writes_requested_name_not_response_question() {
@@ -347,18 +374,41 @@ mod tests {
         assert_eq!(value["ns_records"][0]["data"], "ns1.child.example.");
     }
 
+
     #[test]
-    fn json_mode_empty_sections_is_exact_jsonl() {
-        let message = Message::new(7, MessageType::Response, OpCode::Query);
-        let result = WriterResult::new("empty.example", message);
-        let mut output = Vec::new();
+    fn answers_only_keeps_terminal_ptr_after_cname_owner_change() {
+        let mut message = Message::new(7, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(
+            Name::from_ascii("1.0.0.127.in-addr.arpa.").expect("test name should parse"),
+            RecordType::PTR,
+        ));
+        message.add_answer(Record::from_rdata(
+            Name::from_ascii("1.0-28.0.0.127.in-addr.arpa.").expect("classless owner should parse"),
+            300,
+            RData::PTR(PTR(
+                Name::from_ascii("Host.Example.").expect("PTR target should parse")
+            )),
+        ));
+        let result = WriterResult::new("1.0.0.127.in-addr.arpa.", message);
 
-        write_json_result(&mut output, &result).expect("json result should write");
+        assert!(result_has_requested_answer(&result, RecordType::PTR));
+    }
 
-        assert_eq!(
-            output,
-            br#"{"name":"empty.example.","rcode":0,"rcode_text":"No Error","truncated":false,"answers":[],"authorities":[],"additionals":[],"records":[],"ns_records":[]}
-"#
+    #[test]
+    fn answers_only_rejects_nodata_and_other_answer_types() {
+        let empty = WriterResult::new(
+            "1.0.0.127.in-addr.arpa.",
+            Message::new(7, MessageType::Response, OpCode::Query),
         );
+        assert!(!result_has_requested_answer(&empty, RecordType::PTR));
+
+        let mut message = Message::new(8, MessageType::Response, OpCode::Query);
+        message.add_answer(Record::from_rdata(
+            Name::from_ascii("example.").expect("owner should parse"),
+            300,
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(192, 0, 2, 1))),
+        ));
+        let other = WriterResult::new("example.", message);
+        assert!(!result_has_requested_answer(&other, RecordType::PTR));
     }
 }

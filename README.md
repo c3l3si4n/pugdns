@@ -78,6 +78,19 @@ sudo ./pugdns \
   --metrics-file metrics.json
 ```
 
+A recursive scan accepts a reply only when it echoes exactly one question with
+the queried name, type and class. A reply without a question section, or with
+the question of another name, is ignored, and the query waits for its normal
+retry. Each run starts its DNS IDs and source ports at a random point, so late
+replies to an earlier run do not match the queries of the next run.
+
+A recursive scan never writes a reply with the TC (truncated) bit as a result.
+Rate-limited authorities send TC replies with no records ("RRL slips"). pugDNS
+handles a TC reply as a lost reply: the query keeps its retry deadline, and the
+retry adds EDNS0 (1232-byte UDP payload) so that a large answer can fit. A name
+that gets only TC replies until its retries are exhausted is a timeout. It is
+not in the output. Recursive scans do not use DNS-over-TCP.
+
 ## Procedure 3. Do an iterative scan
 
 An iterative scan starts at the DNS root. You do not need a resolver file.
@@ -91,11 +104,42 @@ sudo ./pugdns \
   --metrics-file metrics.json
 ```
 
+For a direct-authoritative reverse lookup sweep, pass reverse owner names and
+request PTR. `--answers-only` omits NXDOMAIN and NODATA results while retaining
+terminal PTR records reached through RFC 2317 CNAMEs:
+
+```bash
+sudo ./pugdns \
+  --resolve-mode iterative \
+  --query-type PTR \
+  --iterative-cname chase \
+  --authority-profile respectful \
+  --answers-only \
+  --interface eth0 \
+  --domains reverse-names.txt \
+  --output ptr-results.jsonl \
+  --metrics-file ptr-metrics.json
+```
+
+Iterative queries keep RD clear. A truncated UDP authority response is retried
+against the responding authority over DNS-over-TCP.
+
+`--iterative-cname chase` follows a CNAME answer by restarting the iterative walk
+at the target, without leaving the evented engine. The result line keeps the
+queried name; its `answers` and `records` list every followed CNAME in chain
+order, then the final answer. A loop or a chain longer than 16 links stops with
+the CNAMEs alone and counts in `cname_stops`; each followed link counts in
+`cname_chases`. The default, `stop`, returns the first CNAME answer as is.
+
+No-glue referrals have a 5-second nameserver-address budget. When that budget
+expires, pugDNS returns the parent referral as a terminal no-answer result instead
+of holding a scan on an unreachable delegation. Set
+`PUGDNS_ITERATIVE_REFERRAL_ADDRESS_TIMEOUT` to tune the budget.
+
 ## Query types
 
-A recursive scan uses the A record type as the default. To get the IPv6
-addresses, set `--query-type AAAA`. An iterative scan operates only with the A
-record type.
+A recursive scan uses A by default and also accepts `--query-type AAAA`.
+Iterative scans accept A and PTR; AAAA remains recursive-only.
 
 ## How pugDNS works
 

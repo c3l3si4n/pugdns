@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::config::Config;
+use crate::config::{Config, QueryType};
 use crate::output::WriterStats;
 use crate::resolver::IterativeSnapshot;
 
@@ -88,6 +88,8 @@ pub struct RunReport {
 pub struct ReportConfig {
     /// Resolve mode.
     pub resolve_mode: String,
+    /// Requested DNS record type.
+    pub query_type: QueryType,
     /// Iterative engine.
     pub iterative_engine: String,
     /// Authority scheduling profile.
@@ -116,6 +118,8 @@ pub struct ReportConfig {
     pub iterative_cut_coalesce_wait: String,
     /// Whether iterative QNAME minimization is enabled.
     pub iterative_qname_minimize: bool,
+    /// Whether registry probes and RFC 8020 NXDOMAIN cuts are enabled.
+    pub iterative_nxdomain_cut: bool,
     /// Maximum iterative authorities queried per batch.
     pub iterative_authority_fanout: usize,
     /// Maximum TLD authorities queried per batch.
@@ -138,6 +142,8 @@ pub struct ReportConfig {
     pub iterative_addr_coalesce_wait: String,
     /// Minimum glued authorities before skipping no-glue NS address lookups.
     pub iterative_referral_immediate_servers: usize,
+    /// Total wall-clock budget for resolving one referral's no-glue nameserver addresses.
+    pub iterative_referral_address_timeout: String,
     /// Whether no-glue address timeouts return the parent referral.
     pub iterative_referral_address_timeout_fallback: bool,
     /// Active AF_XDP client wait before blocking on the response channel.
@@ -168,6 +174,8 @@ pub struct ReportConfig {
     pub output_enabled: bool,
     /// Output mode.
     pub output_mode: String,
+    /// Whether output is limited to requested-type answers.
+    pub answers_only: bool,
     /// XDP mode.
     pub xdp_mode: String,
     /// Whether lightweight timing counters are enabled.
@@ -382,6 +390,7 @@ pub fn build_report(
         duration_seconds: seconds,
         config: ReportConfig {
             resolve_mode: config.resolve_mode.clone(),
+            query_type: config.query_type,
             iterative_engine: config.iterative_engine.clone(),
             authority_profile: config.authority_profile.clone(),
             workers: worker_count(config),
@@ -400,6 +409,7 @@ pub fn build_report(
             )
             .to_string(),
             iterative_qname_minimize: config.iterative_qname_minimize,
+            iterative_nxdomain_cut: config.iterative_nxdomain_cut,
             iterative_authority_fanout: config.iterative_authority_fanout,
             iterative_tld_authority_fanout: config.iterative_tld_authority_fanout,
             iterative_auth_authority_fanout: config.iterative_auth_authority_fanout,
@@ -415,6 +425,10 @@ pub fn build_report(
             )
             .to_string(),
             iterative_referral_immediate_servers: config.iterative_referral_immediate_servers,
+            iterative_referral_address_timeout: humantime::format_duration(
+                config.iterative_referral_address_timeout,
+            )
+            .to_string(),
             iterative_referral_address_timeout_fallback: config
                 .iterative_referral_address_timeout_fallback,
             iterative_xdp_client_spin: humantime::format_duration(config.iterative_xdp_client_spin)
@@ -432,6 +446,7 @@ pub fn build_report(
             authority_zone_inflight: config.authority_zone_inflight,
             output_enabled: !config.output_file.is_empty(),
             output_mode: config.output_mode.clone(),
+            answers_only: config.answers_only,
             xdp_mode: config.xdp_mode.clone(),
             perf_timings: config.perf_timings,
         },
@@ -802,7 +817,7 @@ fn collect_process_metrics(seconds: f64, processed_domains: u64) -> ReportProces
         system_cpu_seconds,
         total_cpu_seconds,
         cpu_utilization: total_cpu_seconds / seconds,
-        max_rss_kb: usage.ru_maxrss,
+        max_rss_kb: peak_rss_kb().unwrap_or(usage.ru_maxrss),
         voluntary_context_switches: usage.ru_nvcsw,
         involuntary_context_switches: usage.ru_nivcsw,
         context_switches,
@@ -822,6 +837,26 @@ fn get_resource_usage() -> Option<libc::rusage> {
     } else {
         None
     }
+}
+
+/// Peak RSS of this process image in kilobytes.
+///
+/// `ru_maxrss` survives `exec`, so when pugdns is spawned by a large parent it
+/// reports the parent's peak instead. `VmHWM` belongs to the current address
+/// space and starts fresh at `exec`.
+fn peak_rss_kb() -> Option<i64> {
+    parse_vm_hwm_kb(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+fn parse_vm_hwm_kb(status: &str) -> Option<i64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn timeval_seconds(value: libc::timeval) -> f64 {
@@ -873,4 +908,53 @@ fn nanos_to_ms(nanos: u64) -> f64 {
 
 fn nanos_to_us(nanos: u64) -> f64 {
     nanos as f64 / 1_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_rss_reads_vm_hwm_not_vm_rss() {
+        let status = "Name:\tpugdns\nVmPeak:\t 9000000 kB\nVmHWM:\t  123456 kB\nVmRSS:\t   65432 kB\n";
+        assert_eq!(parse_vm_hwm_kb(status), Some(123_456));
+        assert_eq!(parse_vm_hwm_kb("Name:\tpugdns\nVmRSS:\t 65432 kB\n"), None);
+    }
+
+    #[test]
+    fn report_serializes_effective_ptr_mode_and_tcp_counters() {
+        let config = Config {
+            resolve_mode: "iterative".to_owned(),
+            query_type: QueryType::Ptr,
+            authority_profile: "respectful".to_owned(),
+            answers_only: true,
+            ..Config::default()
+        };
+        let report = build_report(
+            &config,
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            RunCounters::default(),
+            NetworkCounters::default(),
+            WriterStats::default(),
+            IterativeSnapshot {
+                tcp_attempts: 3,
+                tcp_successes: 2,
+                tcp_failures: 1,
+                ..IterativeSnapshot::default()
+            },
+            "test",
+            "test",
+            "test",
+        );
+
+        let value = serde_json::to_value(report).expect("report should serialize");
+        assert_eq!(value["config"]["query_type"], "PTR");
+        assert_eq!(value["config"]["authority_profile"], "respectful");
+        assert_eq!(value["config"]["answers_only"], true);
+        assert_eq!(value["config"]["iterative_referral_address_timeout"], "5s");
+        assert_eq!(value["iterative"]["tcp_attempts"], 3);
+        assert_eq!(value["iterative"]["tcp_successes"], 2);
+        assert_eq!(value["iterative"]["tcp_failures"], 1);
+    }
 }

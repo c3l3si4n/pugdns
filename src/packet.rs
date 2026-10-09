@@ -293,7 +293,6 @@ mod tests {
         );
     }
 
-
     fn udp_checksum_residue(ip_header: &[u8], udp_packet: &[u8]) -> u16 {
         let udp_len = u16::from_be_bytes([udp_packet[4], udp_packet[5]]);
         let mut sum = 0u32;

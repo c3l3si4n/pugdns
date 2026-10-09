@@ -209,6 +209,24 @@ impl<T: Copy> XdpRing<T> {
         unsafe { &*self.producer }.store(self.cached_prod, Ordering::Release);
     }
 
+    /// Descriptors produced (published or not) that the kernel has not yet
+    /// consumed. Reads the kernel-owned consumer index once.
+    #[inline]
+    pub(crate) fn producer_outstanding(&self) -> u32 {
+        self.cached_prod
+            .wrapping_sub(unsafe { &*self.consumer }.load(Ordering::Acquire))
+    }
+
+    /// Whether at least one slot is free for the producer, refreshing the
+    /// cached consumer index from the kernel only when the cached view is full.
+    #[inline]
+    pub(crate) fn producer_has_space(&mut self) -> bool {
+        if self.free_slots() == 0 {
+            self.cached_cons = unsafe { &*self.consumer }.load(Ordering::Acquire);
+        }
+        self.free_slots() > 0
+    }
+
     // ── Consumer protocol (RX ring, Completion ring) ─────────────────────
 
     /// Cached available count without refreshing the kernel-side producer.
@@ -452,7 +470,6 @@ mod tests {
             unsafe { std::ptr::write_volatile(self.ring.flags as *mut u32, val) };
         }
     }
-
 
     #[test]
     fn producer_reserve_and_submit() {
